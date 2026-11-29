@@ -1277,10 +1277,11 @@ fn help_text() -> String {
     text.push_str("Без параметров открывается окно программы.\n\n");
     text.push_str("Команды:\n");
     text.push_str("  --transfer <папка> <куда>   перенести папку и оставить на старом месте ссылку\n");
+    text.push_str("                              (синоним /transfer)\n");
     text.push_str("  --plan <папка> <куда>       только проверить пути и показать итоговый путь\n");
     text.push_str("  --journals                  показать записи, требующие внимания\n");
-    text.push_str("  --version                   версия программы\n");
-    text.push_str("  --help                      эта справка\n\n");
+    text.push_str("  --version, -V                версия программы\n");
+    text.push_str("  --help, -h, /?              эта справка\n\n");
     text.push_str("Параметры:\n");
     text.push_str("  --dry-run, -n               то же, что --plan; можно и без --transfer\n");
     text.push_str("  --quiet, -q                 без строк прогресса\n");
@@ -1289,7 +1290,9 @@ fn help_text() -> String {
     text.push_str(
         "Коды возврата: 0 — успех, 1 — отказ или ошибка переноса, 2 — ошибка в параметрах,\n3 — отменено по Ctrl+C. Прогресс выводится в stderr.\n\n",
     );
-    text.push_str("Служебные режимы для снимков окна: --screenshot <файл> [--demo] [--theme light|dark].\n");
+    text.push_str(
+        "Служебные режимы снимков окна: --screenshot <файл> [--demo] [--demo-result]\n[--demo-journals] [--theme light|dark].\n",
+    );
     text
 }
 
@@ -1640,6 +1643,14 @@ mod cli_tests {
         }
         assert!(!is_cli_switch("--nonsense"));
         assert!(parse_cli(&args(&["--nonsense"])).is_err());
+    }
+
+    #[test]
+    fn help_lists_every_switch() {
+        let help = help_text();
+        for switch in CLI_SWITCHES {
+            assert!(help.contains(switch), "the help does not mention {}", switch);
+        }
     }
 
     #[test]

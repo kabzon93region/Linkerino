@@ -122,6 +122,10 @@ struct ReparseLink {
     raw: Vec<u8>,
     link_text: String,
     inside_rel: String,
+    /// The target as this machine resolves it, empty when it cannot be resolved. A relative link
+    /// that points outside the folder is rebuilt from this value, so it keeps pointing at the same
+    /// object from the new location.
+    absolute: String,
     /// True when the link points into the moved folder (or at the folder itself): such a link is
     /// recreated against the new location, everything else keeps its own target text.
     internal: bool,
@@ -209,6 +213,40 @@ fn under_or_equal(child: &str, parent: &str) -> bool {
     win::under_prefix(child, parent)
 }
 
+/// Relative path from one folder to another on the same volume: `..` for the steps they do not
+/// share, then the rest of the target. `None` when they have no common root (another drive), where
+/// no relative path can describe the target. Parts are compared the way NTFS compares names, so a
+/// different letter case cannot turn the result into a path to another folder.
+fn relative_from(base: &str, target: &str) -> Option<String> {
+    let parts = |value: &str| -> Vec<String> {
+        Path::new(value)
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy().to_string())
+            .collect()
+    };
+    let base_parts = parts(base);
+    let target_parts = parts(target);
+    if base_parts.is_empty() || target_parts.is_empty() || !win::equal_paths(&base_parts[0], &target_parts[0]) {
+        return None;
+    }
+    let mut common = 1;
+    while common < base_parts.len()
+        && common < target_parts.len()
+        && win::equal_paths(&base_parts[common], &target_parts[common])
+    {
+        common += 1;
+    }
+    let mut result: Vec<String> = Vec::new();
+    for _ in common..base_parts.len() {
+        result.push("..".to_string());
+    }
+    result.extend(target_parts[common..].iter().cloned());
+    if result.is_empty() {
+        return Some(".".to_string());
+    }
+    Some(result.join("\\"))
+}
+
 fn critical_dirs() -> Vec<String> {
     let mut result = Vec::new();
     for name in ["SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "ProgramData"] {
@@ -247,6 +285,16 @@ pub fn build_plan(source_input: &str, dest_input: &str) -> Plan {
         plan.error = "Укажите папку назначения.".into();
         return plan;
     }
+    // The check runs on the path the user typed, before `canonical` resolves it: resolving follows
+    // the last link and would report the target, so "already a link" would never be seen.
+    if win::attributes(&source_text).map(|attrs| attrs & win::FILE_ATTRIBUTE_REPARSE_POINT != 0).unwrap_or(false) {
+        plan.error = format!("Исходная папка уже является ссылкой: {}", source_text);
+        return plan;
+    }
+    if win::attributes(&dest_text).map(|attrs| attrs & win::FILE_ATTRIBUTE_REPARSE_POINT != 0).unwrap_or(false) {
+        plan.error = format!("Нельзя переносить в ссылку, выберите обычную папку: {}", dest_text);
+        return plan;
+    }
     let Some(source) = win::canonical(&source_text) else {
         plan.error = format!("Не удалось открыть исходную папку: {}", win::error_text(win::last_error()));
         return plan;
@@ -267,16 +315,8 @@ pub fn build_plan(source_input: &str, dest_input: &str) -> Plan {
         plan.error = format!("Исходный путь должен быть папкой: {}", source);
         return plan;
     }
-    if source_attrs & win::FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        plan.error = format!("Исходная папка уже является ссылкой: {}", source);
-        return plan;
-    }
     if !win::is_dir(&dest_parent) {
         plan.error = format!("Место назначения должно быть папкой: {}", dest_parent);
-        return plan;
-    }
-    if win::is_reparse(&dest_parent) {
-        plan.error = format!("Нельзя переносить в ссылку, выберите обычную папку: {}", dest_parent);
         return plan;
     }
     let name = win::leaf(&source);
@@ -597,6 +637,7 @@ fn scan_dir(root: &str, rel: &str, depth: u32, entries: &mut Vec<Entry>, ctx: &m
                     raw: reparse.raw,
                     link_text,
                     inside_rel,
+                    absolute: resolved,
                     internal: inside_root,
                 }),
                 ..Default::default()
@@ -631,6 +672,19 @@ fn scan_dir(root: &str, rel: &str, depth: u32, entries: &mut Vec<Entry>, ctx: &m
         entries.push(file);
     }
     Ok(())
+}
+
+/// How many names of each hard-linked object this run is going to copy. A file whose link count is
+/// larger than this number has other names outside the folder.
+fn count_names_inside(entries: &[Entry]) -> std::collections::HashMap<(u64, u64), usize> {
+    let mut counts: std::collections::HashMap<(u64, u64), usize> = std::collections::HashMap::new();
+    for entry in entries {
+        if entry.is_dir || entry.reparse.is_some() || entry.links <= 1 {
+            continue;
+        }
+        *counts.entry((entry.serial, entry.index)).or_insert(0) += 1;
+    }
+    counts
 }
 
 fn build_hardlink_groups(entries: &mut [Entry]) {
@@ -906,6 +960,19 @@ fn copy_tree(
         // object, not at the old path: the old path only works while the source link exists.
         if link.internal {
             link.link_text = win::join(&plan.dest_final, &link.inside_rel);
+        } else if link.relative && !link.absolute.is_empty() {
+            // A relative link keeps its meaning only if it is rebuilt for the new place: the same
+            // text would be read against another folder. When the two places have no common root
+            // (another drive) no relative path exists, so the absolute target is written and the
+            // link is no longer relative — the check below must expect exactly that.
+            let new_link = win::join(&plan.dest_final, &entries[index].rel);
+            match relative_from(&win::parent(&new_link), &link.absolute) {
+                Some(text) => link.link_text = text,
+                None => {
+                    link.link_text = link.absolute.clone();
+                    link.relative = false;
+                }
+            }
         }
         if ctx.cancel_requested() {
             return Err("Отменено пользователем".into());
@@ -993,7 +1060,7 @@ fn verify_reparse(root: &str, entry: &Entry) -> Result<(), String> {
         return Err(format!("Вид ссылки (файл или каталог) не совпадает: {}", plain));
     }
     // `link_text` is exactly what this run created: the future path for an internal link, the
-    // original target text for an external one.
+    // rebuilt target for an external relative one, the original text when nothing could be rebuilt.
     let expected = if link.link_text.is_empty() {
         win::normalize_target(&link.substitute)
     } else {
@@ -1002,8 +1069,9 @@ fn verify_reparse(root: &str, entry: &Entry) -> Result<(), String> {
     if !win::normalize_target(&actual.substitute).eq_ignore_ascii_case(&expected) {
         return Err(format!("Цель ссылки не совпадает: {} -> {}", plain, actual.substitute));
     }
-    // A link that points into the moved folder is recreated absolute against the new location;
-    // every other link keeps the form it had (relative stays relative).
+    // A link that points into the moved folder is always recreated absolute. An external one keeps
+    // the form it was given: relative when a relative path to the same target exists, absolute when
+    // it had to be rewritten that way. `link.relative` already carries that decision.
     let expected_relative = if link.internal { false } else { link.relative };
     if actual.relative != expected_relative {
         return Err(format!("Вид ссылки (относительная или абсолютная) не совпадает: {}", plain));
@@ -1305,10 +1373,10 @@ fn journal_root(create: bool) -> Option<std::path::PathBuf> {
         return Some(path);
     }
     // "No folder yet" and "cannot look inside" are different answers: only a missing folder means
-    // there is nothing to report.
+    // there is nothing to report. An object of another kind in that place is not "nothing" either —
+    // records cannot be written there, and the caller reports it as unreadable.
     match fs::metadata(&path) {
-        Ok(meta) if meta.is_dir() => Some(path),
-        Ok(_) => None,
+        Ok(_) => Some(path),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(_) => Some(path),
     }
@@ -1858,6 +1926,12 @@ pub fn execute(plan: &Plan, sink: Option<&dyn Sink>, faults: &Faults) -> Outcome
         return outcome;
     }
     let Some(staging_id) = win::object_id(&plan.staging, false) else {
+        // The folder was created a moment ago and is empty: without its identifier nothing may be
+        // deleted by identity, so the name is removed as it is and the path is reported if even that
+        // fails.
+        if !win::delete_dir(&plan.staging) {
+            outcome.leftover = plan.staging.clone();
+        }
         fail(&mut outcome, &journal, "Не удалось подтвердить временную папку. Данные не тронуты.".into(),
              plan.staging.clone(), "failed");
         return outcome;
@@ -1906,6 +1980,19 @@ pub fn execute(plan: &Plan, sink: Option<&dyn Sink>, faults: &Faults) -> Outcome
     // copies is the safe choice: content is preserved, only the link count changes.
     let source_remote = win::volume_info(&plan.source).map(|value| value.remote).unwrap_or(false);
     let grouped_links = entries.iter().filter(|entry| entry.hardlink_primary.is_some()).count();
+    // A file with more links than it has names inside the folder also has names outside it. The copy
+    // cannot keep them linked, so the report says it instead of staying silent.
+    let inside_names = count_names_inside(&entries);
+    let outside_links = entries
+        .iter()
+        .filter(|entry| {
+            if entry.is_dir || entry.reparse.is_some() || entry.links <= 1 {
+                return false;
+            }
+            let inside = inside_names.get(&(entry.serial, entry.index)).copied().unwrap_or(0);
+            inside < entry.links as usize
+        })
+        .count();
     if caps.remote || source_remote {
         for entry in entries.iter_mut() {
             entry.hardlink_primary = None;
@@ -1945,6 +2032,13 @@ pub fn execute(plan: &Plan, sink: Option<&dyn Sink>, faults: &Faults) -> Outcome
         if caps.remote || source_remote {
             notes.push_str("Сетевое хранилище: жёсткие ссылки не объединяются, чтобы не связать разные файлы.\n");
         }
+    } else if outside_links > 0 {
+        // Nothing is lost: the outside names keep the old object. Only the shared identity of the
+        // copies changes, and that must be visible instead of silent.
+        notes.push_str(&format!(
+            "Жёсткие ссылки за пределы папки не сохранены: {} файл(ов). Внешние имена остались прежними, связь с ними разорвана.\n",
+            outside_links
+        ));
     }
     outcome.notes = notes;
 
@@ -2293,7 +2387,7 @@ fn protect_from_losses(entries: &[Entry], caps: &Caps) -> Option<String> {
 /// missing, or the old folder may still occupy space. Refusals that leave the source in place
 /// (`failed`, `cancelled`) stay on disk for diagnosis and are not reported at startup, because the
 /// user already saw their result and nothing was moved.
-const ATTENTION_STATES: [&str; 13] = [
+const ATTENTION_STATES: [&str; 14] = [
     "start",
     "copying",
     "verified",
@@ -2306,6 +2400,7 @@ const ATTENTION_STATES: [&str; 13] = [
     "cleanup-skipped-durability",
     "cleanup-skipped-metadata",
     "link-lost",
+    "relink-failed",
     "relink-failed-leftover",
 ];
 
@@ -2332,6 +2427,7 @@ impl JournalSummary {
                 "резерв сохранён намеренно"
             }
             "link-lost" => "ссылка перестала работать, резерв сохранён",
+            "relink-failed" => "копия осталась на новом месте, ссылка не создана",
             "relink-failed-leftover" => "исходное имя не вернулось, данные в двух местах",
             "unreadable" => "запись журнала не читается",
             _ => "состояние неизвестно",

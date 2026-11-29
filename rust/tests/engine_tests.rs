@@ -702,7 +702,7 @@ fn interrupted_transfer_keeps_a_journal() {
     assert!(!outcome.ok);
     let journals = engine::unfinished_journals();
     let found = journals.iter().find(|journal| journal.source.contains(&root.to_string_lossy().to_string()));
-    // relink-failed is a finished state, so it must be kept on disk but not reported as pending.
+    // The record must be kept on disk, and it must also be reported: the copy stays at the new place.
     let dir = PathBuf::from(std::env::var("LINKERINO_JOURNAL_DIR").unwrap());
     let files: Vec<PathBuf> = fs::read_dir(&dir)
         .unwrap()
@@ -715,7 +715,11 @@ fn interrupted_transfer_keeps_a_journal() {
         })
         .collect();
     assert_eq!(files.len(), 1, "the journal of the failed link must describe the situation");
-    assert!(found.is_none(), "a finished state must not be reported as pending");
+    // The copy stays at the new place while the original is back in place: the data is in two
+    // places, so the record must be shown at the next start, not hidden as a finished state.
+    let reported = found.expect("a failed link leaves the copy behind, so the record must be shown");
+    assert_eq!(reported.state, "relink-failed");
+    assert_eq!(reported.state_text(), "копия осталась на новом месте, ссылка не создана");
     for file in files {
         let _ = fs::remove_file(file);
     }
@@ -888,4 +892,128 @@ fn junction_inside_source_points_at_the_new_place() {
     );
     assert!(read(&copied.join("file.txt")) == b"inner junction");
     cleanup(&root);
+}
+
+#[test]
+fn symlink_source_is_refused() {
+    let root = temp_root();
+    require_symlinks(&root);
+    let real = root.join("real");
+    write(&real.join("file.txt"), b"payload");
+    let link = root.join("link");
+    win::symlink(&link.to_string_lossy(), &real.to_string_lossy(), true).expect("symlink");
+    let dest_parent = root.join("dest");
+    fs::create_dir_all(&dest_parent).unwrap();
+    let plan = engine::build_plan(&link.to_string_lossy(), &dest_parent.to_string_lossy());
+    cleanup(&root);
+    assert!(!plan.valid, "a link must not be silently replaced by its target");
+    assert!(plan.error.contains("уже является ссылкой"), "{}", plan.error);
+}
+
+#[test]
+fn symlink_destination_is_refused() {
+    let root = temp_root();
+    require_symlinks(&root);
+    let source = root.join("Data");
+    write(&source.join("file.txt"), b"payload");
+    let real_dest = root.join("real-dest");
+    fs::create_dir_all(&real_dest).unwrap();
+    let link_dest = root.join("link-dest");
+    win::symlink(&link_dest.to_string_lossy(), &real_dest.to_string_lossy(), true).expect("symlink");
+    let plan = engine::build_plan(&source.to_string_lossy(), &link_dest.to_string_lossy());
+    cleanup(&root);
+    assert!(!plan.valid, "a linked destination must not be silently resolved");
+    assert!(plan.error.contains("в ссылку"), "{}", plan.error);
+}
+
+#[test]
+fn external_relative_link_keeps_its_target() {
+    let root = temp_root();
+    require_symlinks(&root);
+    // The link resolves to `root/a/target` from `root/a/b/Src`; the copy lands two levels higher,
+    // where the same text would mean something else.
+    let source = root.join("a").join("b").join("Src");
+    let target = root.join("a").join("target");
+    write(&target.join("marker.txt"), b"marker");
+    fs::create_dir_all(&source).unwrap();
+    let link = source.join("reldir");
+    win::symlink(&link.to_string_lossy(), "..\\..\\target", true).expect("symlink");
+    assert!(link.join("marker.txt").exists(), "the fixture link must work before the move");
+    let dest_parent = root.join("dest");
+    fs::create_dir_all(&dest_parent).unwrap();
+    let plan = engine::build_plan(&source.to_string_lossy(), &dest_parent.to_string_lossy());
+    assert!(plan.valid, "{}", plan.error);
+    let outcome = engine::execute(&plan, None, &Faults::default());
+    assert!(outcome.ok, "{} / {}", outcome.message, outcome.detail);
+    let moved = Path::new(&plan.dest_final).join("reldir");
+    let marker = moved.join("marker.txt");
+    let link_still_works = marker.exists();
+    let stored = win::read_reparse(&moved.to_string_lossy()).expect("reparse");
+    cleanup(&root);
+    assert!(link_still_works, "the link must still reach the same folder, target text: {}", stored.substitute);
+    assert!(stored.relative, "a relative link must stay relative: {}", stored.substitute);
+}
+
+#[test]
+fn hard_link_outside_the_folder_is_reported() {
+    let root = temp_root();
+    require_symlinks(&root);
+    let source = root.join("Data");
+    let inside = source.join("inside.txt");
+    write(&inside, b"shared payload");
+    let outside = root.join("outside.txt");
+    assert!(win::hard_link(&inside.to_string_lossy(), &outside.to_string_lossy()), "hard link");
+    let dest_parent = root.join("dest");
+    fs::create_dir_all(&dest_parent).unwrap();
+    let plan = engine::build_plan(&source.to_string_lossy(), &dest_parent.to_string_lossy());
+    assert!(plan.valid, "{}", plan.error);
+    let outcome = engine::execute(&plan, None, &Faults::default());
+    let notes = outcome.notes.clone();
+    let backup_exists = win::path_exists(&plan.backup);
+    cleanup(&root);
+    assert!(outcome.ok, "{} / {}", outcome.message, outcome.detail);
+    assert!(notes.contains("за пределы папки"), "the report must mention the unsaved link: {:?}", notes);
+    // Nothing was lost: the outside name kept the object, so the backup is not kept for it.
+    assert!(!backup_exists, "the backup is not needed when no data was lost");
+}
+
+#[test]
+fn hard_link_partly_outside_is_reported() {
+    let root = temp_root();
+    require_symlinks(&root);
+    let source = root.join("Data");
+    let first = source.join("a.txt");
+    write(&first, b"shared payload");
+    let second = source.join("b.txt");
+    assert!(win::hard_link(&first.to_string_lossy(), &second.to_string_lossy()), "hard link inside");
+    let outside = root.join("outside.txt");
+    assert!(win::hard_link(&first.to_string_lossy(), &outside.to_string_lossy()), "hard link outside");
+    let dest_parent = root.join("dest");
+    fs::create_dir_all(&dest_parent).unwrap();
+    let plan = engine::build_plan(&source.to_string_lossy(), &dest_parent.to_string_lossy());
+    assert!(plan.valid, "{}", plan.error);
+    let outcome = engine::execute(&plan, None, &Faults::default());
+    let notes = outcome.notes.clone();
+    cleanup(&root);
+    assert!(outcome.ok, "{} / {}", outcome.message, outcome.detail);
+    // Two names are inside and one is outside: the group is preserved, but the outside name is not.
+    assert!(notes.contains("за пределы папки"), "the report must mention the outside name: {:?}", notes);
+}
+
+#[test]
+fn unusable_journal_folder_is_reported() {
+    init_journals();
+    let root = temp_root();
+    let blocked = root.join("journal-as-file.txt");
+    fs::write(&blocked, b"not a folder").unwrap();
+    let previous = std::env::var("LINKERINO_JOURNAL_DIR").ok();
+    std::env::set_var("LINKERINO_JOURNAL_DIR", &blocked);
+    let journals = engine::unfinished_journals();
+    match previous {
+        Some(value) => std::env::set_var("LINKERINO_JOURNAL_DIR", value),
+        None => std::env::remove_var("LINKERINO_JOURNAL_DIR"),
+    }
+    cleanup(&root);
+    assert_eq!(journals.len(), 1, "a place that cannot hold records is not 'nothing to report'");
+    assert_eq!(journals[0].state, "unreadable");
 }
