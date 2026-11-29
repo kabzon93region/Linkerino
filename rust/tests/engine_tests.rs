@@ -95,10 +95,14 @@ fn require_symlinks(probe_dir: &Path) {
 fn cleanup(root: &Path) {
     remove_tree(root);
     let root_text = root.to_string_lossy().to_string();
+    let canonical_text = win::canonical(&root_text).unwrap_or_else(|| root_text.clone());
     for journal in engine::unfinished_journals() {
         let relevant = journal.source.contains(&root_text)
             || journal.dest.contains(&root_text)
-            || journal.backup.contains(&root_text);
+            || journal.backup.contains(&root_text)
+            || journal.source.contains(&canonical_text)
+            || journal.dest.contains(&canonical_text)
+            || journal.backup.contains(&canonical_text);
         if relevant {
             let _ = fs::remove_file(&journal.path);
         }
@@ -701,7 +705,9 @@ fn interrupted_transfer_keeps_a_journal() {
     let outcome = engine::execute(&plan, None, &faults);
     assert!(!outcome.ok);
     let journals = engine::unfinished_journals();
-    let found = journals.iter().find(|journal| journal.source.contains(&root.to_string_lossy().to_string()));
+    // The journal stores the path as this machine resolves it: compare with the plan, not with the
+    // temporary root, which can be a short 8.3 name on some machines.
+    let found = journals.iter().find(|journal| journal.source == plan.source);
     // The record must be kept on disk, and it must also be reported: the copy stays at the new place.
     let dir = PathBuf::from(std::env::var("LINKERINO_JOURNAL_DIR").unwrap());
     let files: Vec<PathBuf> = fs::read_dir(&dir)
