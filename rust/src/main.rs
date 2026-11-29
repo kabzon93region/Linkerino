@@ -131,6 +131,19 @@ enum Msg {
     Done(engine::Outcome),
 }
 
+/// The pair of counters that describes the current phase: bytes while they are known, otherwise
+/// files. The window and the command line both read progress from here, so they can never disagree
+/// about which counter counts.
+fn progress_counters(progress: &engine::Progress) -> (u64, u64) {
+    if progress.bytes_total > 0 {
+        (progress.bytes_done, progress.bytes_total)
+    } else if progress.files_total > 0 {
+        (progress.files_done, progress.files_total)
+    } else {
+        (0, 0)
+    }
+}
+
 struct ChannelSink {
     tx: Sender<Msg>,
     cancel: Arc<AtomicBool>,
@@ -522,13 +535,8 @@ impl App {
                 match message {
                     Msg::Progress(progress) => {
                         self.phase = progress.phase;
-                        let percent = if progress.bytes_total > 0 {
-                            progress.bytes_done as f32 / progress.bytes_total as f32
-                        } else if progress.files_total > 0 {
-                            progress.files_done as f32 / progress.files_total as f32
-                        } else {
-                            0.0
-                        };
+                        let (done, total) = progress_counters(&progress);
+                        let percent = if total > 0 { done as f32 / total as f32 } else { 0.0 };
                         self.percent = percent.clamp(0.0, 1.0);
                         self.status = if progress.item.is_empty() {
                             progress.phase.text().to_string()
@@ -985,6 +993,17 @@ fn expect_no_paths(positional: &[String]) -> Result<(), String> {
     }
 }
 
+/// Every switch that makes the program act as a command line instead of opening the window.
+/// `main` chooses the mode by this list and `parse_cli` acts on the same names, so a switch cannot
+/// be understood on one side and unknown on the other.
+const CLI_SWITCHES: &[&str] =
+    &["--transfer", "/transfer", "--plan", "--journals", "--version", "-V", "--help", "-h", "/?", "--dry-run",
+      "-n", "--json", "--quiet", "-q"];
+
+fn is_cli_switch(arg: &str) -> bool {
+    CLI_SWITCHES.contains(&arg)
+}
+
 fn parse_cli(args: &[String]) -> Result<(CliCommand, CliFlags), String> {
     let mut flags = CliFlags::default();
     let mut verb: Option<&'static str> = None;
@@ -994,6 +1013,11 @@ fn parse_cli(args: &[String]) -> Result<(CliCommand, CliFlags), String> {
         if positional_only {
             positional.push(arg.clone());
             continue;
+        }
+        // A word that starts with a dash is a switch: one that is not in the list is a usage error,
+        // so the set of accepted names is decided in one place.
+        if arg != "-" && arg != "--" && arg.starts_with('-') && !is_cli_switch(arg) {
+            return Err(format!("Неизвестный параметр: {}", arg));
         }
         match arg.as_str() {
             "--" => positional_only = true,
@@ -1005,9 +1029,6 @@ fn parse_cli(args: &[String]) -> Result<(CliCommand, CliFlags), String> {
             "--journals" => set_verb(&mut verb, "journals")?,
             "--version" | "-V" => set_verb(&mut verb, "version")?,
             "--help" | "-h" | "/?" => set_verb(&mut verb, "help")?,
-            other if other.starts_with('-') && other != "-" => {
-                return Err(format!("Неизвестный параметр: {}", other));
-            }
             other => positional.push(other.to_string()),
         }
     }
@@ -1174,13 +1195,8 @@ impl engine::Sink for CliSink {
         if self.quiet {
             return;
         }
-        let percent = if progress.bytes_total > 0 {
-            (progress.bytes_done.saturating_mul(100) / progress.bytes_total) as u32
-        } else if progress.files_total > 0 {
-            (progress.files_done.saturating_mul(100) / progress.files_total) as u32
-        } else {
-            0
-        };
+        let (done, total) = progress_counters(progress);
+        let percent = if total > 0 { (done.saturating_mul(100) / total) as u32 } else { 0 };
         let bucket = percent / 10 * 10;
         let phase_changed = match self.last_phase.lock() {
             Ok(mut last) => {
@@ -1464,25 +1480,7 @@ fn main() -> eframe::Result<()> {
         );
         std::process::exit(code);
     }
-    let cli = args.iter().any(|arg| {
-        matches!(
-            arg.as_str(),
-            "--transfer"
-                | "/transfer"
-                | "--plan"
-                | "--journals"
-                | "--version"
-                | "-V"
-                | "--help"
-                | "-h"
-                | "/?"
-                | "--dry-run"
-                | "-n"
-                | "--json"
-                | "--quiet"
-                | "-q"
-        )
-    });
+    let cli = args.iter().any(|arg| is_cli_switch(arg));
     if cli {
         let code = run_cli(&args);
         std::process::exit(code);
@@ -1610,6 +1608,38 @@ mod cli_tests {
         assert!(parse_cli(&args(&["--version", "--help"])).is_err());
         // Repeating the same command is harmless and still a usage error only if paths disagree.
         assert!(parse_cli(&args(&["--journals", "--journals"])).is_ok());
+    }
+
+    #[test]
+    fn every_listed_switch_is_understood() {
+        // The window and the parser share one list. Every name in it must actually be handled, not
+        // merely tolerated: a switch without a branch would silently become a path, so each one is
+        // checked by its visible effect. A name outside the list must be rejected as unknown.
+        let with_paths = ["C:\\a", "D:\\b"];
+        for switch in CLI_SWITCHES {
+            assert!(is_cli_switch(switch), "{} is in the list but not recognised", switch);
+            let effect = match *switch {
+                // A command switch names the command the line runs.
+                "--transfer" | "/transfer" => {
+                    matches!(parse_cli(&args(&[switch, with_paths[0], with_paths[1]])), Ok((CliCommand::Transfer { .. }, _)))
+                }
+                "--plan" | "--dry-run" | "-n" => {
+                    matches!(parse_cli(&args(&[switch, with_paths[0], with_paths[1]])), Ok((CliCommand::Plan { .. }, _)))
+                }
+                "--journals" => matches!(parse_cli(&args(&[switch])), Ok((CliCommand::Journals, _))),
+                "--version" | "-V" => matches!(parse_cli(&args(&[switch])), Ok((CliCommand::Version, _))),
+                "--help" | "-h" | "/?" => matches!(parse_cli(&args(&[switch])), Ok((CliCommand::Help, _))),
+                // A flag changes how the same command reports.
+                "--json" => matches!(parse_cli(&args(&["--plan", with_paths[0], with_paths[1], switch])),
+                                     Ok((_, flags)) if flags.json),
+                "--quiet" | "-q" => matches!(parse_cli(&args(&["--plan", with_paths[0], with_paths[1], switch])),
+                                             Ok((_, flags)) if flags.quiet),
+                other => panic!("{} is listed in CLI_SWITCHES but has no expectation here", other),
+            };
+            assert!(effect, "{} is listed but the parser ignores it", switch);
+        }
+        assert!(!is_cli_switch("--nonsense"));
+        assert!(parse_cli(&args(&["--nonsense"])).is_err());
     }
 
     #[test]

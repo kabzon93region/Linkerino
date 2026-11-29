@@ -464,6 +464,51 @@ fn copy_stream(source: &str, target: &str, ctx: &mut Ctx) -> std::io::Result<Str
     Ok(format!("{:x}", hasher.finalize()))
 }
 
+/// Lists the named streams of one object. The order is whatever the system returns; every caller
+/// that compares sets sorts the names, so the order is not part of the meaning.
+fn list_streams(path: &str) -> Result<Vec<StreamInfo>, String> {
+    let streams = win::streams(path)
+        .map_err(|code| format!("Не удалось перечислить потоки {}: {}", path, win::error_text(code)))?;
+    Ok(streams
+        .into_iter()
+        .map(|stream| StreamInfo { name: stream.name, size: stream.size, hash: String::new() })
+        .collect())
+}
+
+/// Lists the streams of one object and reads a hash for each of them.
+fn collect_streams(path: &str, ctx: &mut Ctx) -> Result<Vec<StreamInfo>, String> {
+    let mut streams = list_streams(path)?;
+    for stream in streams.iter_mut() {
+        let stream_file = stream_path(path, &stream.name);
+        stream.hash =
+            hash_file(&stream_file, ctx).map_err(|error| format!("Ошибка чтения потока {}: {}", stream_file, error))?;
+    }
+    Ok(streams)
+}
+
+/// What a comparison of two stream sets found.
+enum StreamDiff {
+    Same,
+    Length,
+    Names,
+}
+
+/// Compares the stream sets as sets: the length first, then the sorted names.
+fn stream_diff(actual: &[StreamInfo], expected: &[StreamInfo]) -> StreamDiff {
+    if actual.len() != expected.len() {
+        return StreamDiff::Length;
+    }
+    let mut actual_names: Vec<&str> = actual.iter().map(|stream| stream.name.as_str()).collect();
+    let mut expected_names: Vec<&str> = expected.iter().map(|stream| stream.name.as_str()).collect();
+    actual_names.sort();
+    expected_names.sort();
+    if actual_names == expected_names {
+        StreamDiff::Same
+    } else {
+        StreamDiff::Names
+    }
+}
+
 fn scan_dir(root: &str, rel: &str, depth: u32, entries: &mut Vec<Entry>, ctx: &mut Ctx) -> Result<(), String> {
     if depth > 512 {
         return Err(format!("Слишком глубокая вложенность каталогов: {}", rel));
@@ -471,7 +516,7 @@ fn scan_dir(root: &str, rel: &str, depth: u32, entries: &mut Vec<Entry>, ctx: &m
     if ctx.cancel_requested() {
         return Err("Отменено пользователем".into());
     }
-    let plain = if rel.is_empty() { root.to_string() } else { win::join(root, rel) };
+    let plain = win::join(root, rel);
     let Some(info) = win::file_info(&plain, false) else {
         return Err(format!("Не удалось прочитать каталог {}", plain));
     };
@@ -489,15 +534,7 @@ fn scan_dir(root: &str, rel: &str, depth: u32, entries: &mut Vec<Entry>, ctx: &m
         dacl_explicit: win::acl_has_explicit(&plain).unwrap_or(true),
         ..Default::default()
     };
-    dir.streams = win::streams(&plain)
-        .map_err(|code| format!("Не удалось перечислить потоки {}: {}", plain, win::error_text(code)))?
-        .into_iter()
-        .map(|s| StreamInfo { name: s.name, size: s.size, hash: String::new() })
-        .collect();
-    for stream in dir.streams.iter_mut() {
-        let path = stream_path(&plain, &stream.name);
-        stream.hash = hash_file(&path, ctx).map_err(|e| format!("Ошибка чтения потока {}: {}", path, e))?;
-    }
+    dir.streams = collect_streams(&plain, ctx)?;
     entries.push(dir);
     let read_dir = match fs::read_dir(&plain) {
         Ok(value) => value,
@@ -514,7 +551,7 @@ fn scan_dir(root: &str, rel: &str, depth: u32, entries: &mut Vec<Entry>, ctx: &m
         if ctx.cancel_requested() {
             return Err("Отменено пользователем".into());
         }
-        let child_rel = if rel.is_empty() { name.clone() } else { win::join(rel, &name) };
+        let child_rel = win::join(rel, &name);
         let child_plain = win::join(&plain, &name);
         let Some(attrs) = win::attributes(&child_plain) else {
             return Err(format!("Не удалось прочитать атрибуты {}", child_plain));
@@ -587,15 +624,7 @@ fn scan_dir(root: &str, rel: &str, depth: u32, entries: &mut Vec<Entry>, ctx: &m
             dacl_explicit: win::acl_has_explicit(&child_plain).unwrap_or(true),
             ..Default::default()
         };
-        file.streams = win::streams(&child_plain)
-            .map_err(|code| format!("Не удалось перечислить потоки {}: {}", child_plain, win::error_text(code)))?
-            .into_iter()
-            .map(|s| StreamInfo { name: s.name, size: s.size, hash: String::new() })
-            .collect();
-        for stream in file.streams.iter_mut() {
-            let path = stream_path(&child_plain, &stream.name);
-            stream.hash = hash_file(&path, ctx).map_err(|e| format!("Ошибка чтения потока {}: {}", path, e))?;
-        }
+        file.streams = collect_streams(&child_plain, ctx)?;
         if file.links > 1 {
             file.hash = Some(hash_file(&child_plain, ctx).map_err(|e| format!("Ошибка чтения {}: {}", child_plain, e))?);
         }
@@ -839,7 +868,7 @@ fn copy_tree(
             continue;
         }
         let rel = entries[index].rel.clone();
-        let target = if rel.is_empty() { plan.staging.clone() } else { win::join(&plan.staging, &rel) };
+        let target = win::join(&plan.staging, &rel);
         // An object that already exists is never accepted: the copy must consist of new objects only.
         // The staging root itself was created and identified by `execute`, so it is reused as is.
         if !rel.is_empty() {
@@ -853,13 +882,13 @@ fn copy_tree(
             }
         }
         if caps.acl {
-            let source = if rel.is_empty() { plan.source.clone() } else { win::join(&plan.source, &rel) };
+            let source = win::join(&plan.source, &rel);
             if !win::apply_acl(&source, &target) {
                 return Err(format!("Не удалось сохранить права доступа для {}", target));
             }
         }
         if caps.dir_streams && !entries[index].streams.is_empty() {
-            let source = if rel.is_empty() { plan.source.clone() } else { win::join(&plan.source, &rel) };
+            let source = win::join(&plan.source, &rel);
             for stream_index in 0..entries[index].streams.len() {
                 let name = entries[index].streams[stream_index].name.clone();
                 let source_stream = stream_path(&source, &name);
@@ -933,7 +962,7 @@ fn copy_tree(
         if !entry.is_dir || entry.reparse.is_some() {
             continue;
         }
-        let target = if entry.rel.is_empty() { plan.staging.clone() } else { win::join(&plan.staging, &entry.rel) };
+        let target = win::join(&plan.staging, &entry.rel);
         if !win::set_times(&target, entry.created, entry.modified, entry.modified) {
             return Err(format!("Не удалось сохранить даты {}", target));
         }
@@ -945,7 +974,7 @@ fn copy_tree(
     }
     Ok(())
 }
-fn verify_reparse(root: &str, entry: &Entry, caps: &Caps) -> Result<(), String> {
+fn verify_reparse(root: &str, entry: &Entry) -> Result<(), String> {
     let plain = win::join(root, &entry.rel);
     let Some(attrs) = win::attributes(&plain) else {
         return Err(format!("Ссылка не создана: {}", plain));
@@ -979,14 +1008,13 @@ fn verify_reparse(root: &str, entry: &Entry, caps: &Caps) -> Result<(), String> 
     if actual.relative != expected_relative {
         return Err(format!("Вид ссылки (относительная или абсолютная) не совпадает: {}", plain));
     }
-    let _ = caps;
     Ok(())
 }
 
 fn verify_entry(root: &str, entry: &Entry, ctx: &mut Ctx, caps: &Caps) -> Result<(), String> {
-    let plain = if entry.rel.is_empty() { root.to_string() } else { win::join(root, &entry.rel) };
+    let plain = win::join(root, &entry.rel);
     if entry.reparse.is_some() {
-        return verify_reparse(root, entry, caps);
+        return verify_reparse(root, entry);
     }
     let Some(info) = win::file_info(&plain, false) else {
         return Err(format!("Не удалось прочитать {}", plain));
@@ -1020,18 +1048,11 @@ fn verify_entry(root: &str, entry: &Entry, ctx: &mut Ctx, caps: &Caps) -> Result
             return Err(format!("Содержимое файла не совпадает: {}", plain));
         }
         if caps.streams {
-            let actual = win::streams(&plain)
-                .map_err(|code| format!("Не удалось перечислить потоки {}: {}", plain, win::error_text(code)))?;
-            if actual.len() != entry.streams.len() {
-                return Err(format!("Набор потоков файла не совпадает: {}", plain));
-            }
-            // Order is not part of the meaning: names are compared as a set.
-            let mut actual_names: Vec<&str> = actual.iter().map(|stream| stream.name.as_str()).collect();
-            let mut expected_names: Vec<&str> = entry.streams.iter().map(|stream| stream.name.as_str()).collect();
-            actual_names.sort();
-            expected_names.sort();
-            if actual_names != expected_names {
-                return Err(format!("Имена потоков файла не совпадают: {}", plain));
+            let actual = list_streams(&plain)?;
+            match stream_diff(&actual, &entry.streams) {
+                StreamDiff::Same => {}
+                StreamDiff::Length => return Err(format!("Набор потоков файла не совпадает: {}", plain)),
+                StreamDiff::Names => return Err(format!("Имена потоков файла не совпадают: {}", plain)),
             }
             for stream in entry.streams.iter() {
                 let path = stream_path(&plain, &stream.name);
@@ -1048,17 +1069,11 @@ fn verify_entry(root: &str, entry: &Entry, ctx: &mut Ctx, caps: &Caps) -> Result
             return Err(format!("Атрибуты каталога не совпадают: {}", plain));
         }
         if caps.dir_streams {
-            let actual = win::streams(&plain)
-                .map_err(|code| format!("Не удалось перечислить потоки {}: {}", plain, win::error_text(code)))?;
-            if actual.len() != entry.streams.len() {
-                return Err(format!("Набор потоков каталога не совпадает: {}", plain));
-            }
-            let mut actual_names: Vec<&str> = actual.iter().map(|stream| stream.name.as_str()).collect();
-            let mut expected_names: Vec<&str> = entry.streams.iter().map(|stream| stream.name.as_str()).collect();
-            actual_names.sort();
-            expected_names.sort();
-            if actual_names != expected_names {
-                return Err(format!("Имена потоков каталога не совпадают: {}", plain));
+            let actual = list_streams(&plain)?;
+            match stream_diff(&actual, &entry.streams) {
+                StreamDiff::Same => {}
+                StreamDiff::Length => return Err(format!("Набор потоков каталога не совпадает: {}", plain)),
+                StreamDiff::Names => return Err(format!("Имена потоков каталога не совпадают: {}", plain)),
             }
             for stream in entry.streams.iter() {
                 let path = stream_path(&plain, &stream.name);
@@ -1084,7 +1099,7 @@ fn collect_paths(root: &str, ctx: &mut Ctx) -> Result<Vec<String>, String> {
             return Err("Отменено пользователем".into());
         }
         out.push(rel.to_string());
-        let plain = if rel.is_empty() { root.to_string() } else { win::join(root, rel) };
+        let plain = win::join(root, rel);
         let read = fs::read_dir(&plain).map_err(|e| format!("Не удалось прочитать {}: {}", plain, e))?;
         for item in read {
             if ctx.cancel_requested() {
@@ -1097,7 +1112,7 @@ fn collect_paths(root: &str, ctx: &mut Ctx) -> Result<Vec<String>, String> {
                 .to_str()
                 .map(|value| value.to_string())
                 .ok_or_else(|| format!("В {} есть имя, которое нельзя прочитать как Unicode", plain))?;
-            let child_rel = if rel.is_empty() { name.clone() } else { win::join(rel, &name) };
+            let child_rel = win::join(rel, &name);
             let child_plain = win::join(&plain, &name);
             let attrs = win::attributes(&child_plain)
                 .ok_or_else(|| format!("Не удалось прочитать атрибуты {}", child_plain))?;
@@ -1189,7 +1204,7 @@ fn verify_source_unchanged(plan: &Plan, entries: &[Entry], ctx: &mut Ctx) -> Res
         if ctx.cancel_requested() {
             return Err("Отменено пользователем".into());
         }
-        let plain = if entry.rel.is_empty() { plan.source.clone() } else { win::join(&plan.source, &entry.rel) };
+        let plain = win::join(&plan.source, &entry.rel);
         if let Some(link) = &entry.reparse {
             let actual = win::read_reparse(&plain)
                 .map_err(|code| format!("Не удалось прочитать ссылку {}: {}", plain, win::error_text(code)))?;
@@ -1496,23 +1511,17 @@ fn remove_tree_held(
 /// Re-lists the streams and re-reads every recorded one through its own handle. A stream that was
 /// added, removed or changed since the scan stops the delete.
 fn check_streams(path: &str, expected: &[StreamInfo], expected_id: win::ObjectId) -> Result<(), String> {
+    let actual = list_streams(path)?;
     if expected.is_empty() {
-        if win::streams(path).map(|actual| actual.is_empty()).unwrap_or(false) {
+        if actual.is_empty() {
             return Ok(());
         }
         return Err(format!("У объекта появились новые потоки: {}", path));
     }
-    let actual = win::streams(path)
-        .map_err(|code| format!("Не удалось перечислить потоки {}: {}", path, win::error_text(code)))?;
-    if actual.len() != expected.len() {
-        return Err(format!("Набор потоков изменился: {}", path));
-    }
-    let mut actual_names: Vec<&str> = actual.iter().map(|stream| stream.name.as_str()).collect();
-    let mut expected_names: Vec<&str> = expected.iter().map(|stream| stream.name.as_str()).collect();
-    actual_names.sort();
-    expected_names.sort();
-    if actual_names != expected_names {
-        return Err(format!("Имена потоков изменились: {}", path));
+    match stream_diff(&actual, expected) {
+        StreamDiff::Same => {}
+        StreamDiff::Length => return Err(format!("Набор потоков изменился: {}", path)),
+        StreamDiff::Names => return Err(format!("Имена потоков изменились: {}", path)),
     }
     for stream in expected {
         let stream_file = stream_path(path, &stream.name);
@@ -1573,8 +1582,7 @@ fn delete_backup(
             ));
         }
         processed += 1;
-        let dest_plain =
-            if entry.rel.is_empty() { plan.dest_final.clone() } else { win::join(&plan.dest_final, &entry.rel) };
+        let dest_plain = win::join(&plan.dest_final, &entry.rel);
         // The hold is what makes the check below meaningful: while the object is open without write
         // sharing nothing can change it or replace it before its backup is deleted. A plain folder
         // is not held — it carries no data of its own and every file inside is held with its entry;
@@ -1597,7 +1605,7 @@ fn delete_backup(
         };
         verify_entry(&plan.dest_final, entry, &mut ctx, caps)
             .map_err(|error| copy_changed(format!("Копия изменилась после сверки: {}", error)))?;
-        let plain = if entry.rel.is_empty() { plan.backup.clone() } else { win::join(&plan.backup, &entry.rel) };
+        let plain = win::join(&plan.backup, &entry.rel);
         let expected = win::ObjectId { serial: entry.serial, index: entry.index };
         let access = win::READ_DATA_ACCESS | win::READ_ATTRIBUTES_ACCESS | win::WRITE_ATTRIBUTES_ACCESS
             | win::DELETE_ACCESS;
@@ -1655,9 +1663,8 @@ fn delete_backup(
             continue;
         }
 
-        if info.attrs & win::FILE_ATTRIBUTE_DIRECTORY != 0 {
-            return Err(stop(format!("Тип объекта в резерве изменился: {}", plain)));
-        }
+        // Not a link and not a directory here: the entry is a file, and the fields below decide
+        // whether the object still matches the one that was scanned.
         if info.id() != expected || info.size != entry.size || info.modified != entry.modified {
             return Err(stop(format!("Файл резерва изменился: {}", plain)));
         }
@@ -1761,6 +1768,42 @@ fn revalidate_plan(plan: &Plan) -> Result<(), String> {
     Ok(())
 }
 
+/// Records a failed transfer: the message a person sees, the reason in `detail` and the state in the
+/// recovery journal.
+fn fail_transfer(outcome: &mut Outcome, journal: &Journal, message: String, detail: String, state: &str) {
+    outcome.ok = false;
+    outcome.message = message;
+    outcome.detail = detail.clone();
+    let _ = journal.save(state, &format!("error={}", detail));
+}
+
+/// Ends the transfer before anything was published: the temporary copy is removed (only the objects
+/// this run created), cancellation is reported with its reason, and every other error stops the
+/// transfer with a message. All such paths record the reason in `detail`, so the window and the
+/// command line describe the same outcome.
+#[allow(clippy::too_many_arguments)]
+fn stop_before_publish(
+    outcome: &mut Outcome,
+    journal: &Journal,
+    plan: &Plan,
+    staging_id: win::ObjectId,
+    created: &std::collections::HashSet<win::ObjectId>,
+    cancelled: bool,
+    cancelled_message: &str,
+    message: &str,
+    error: String,
+) {
+    cleanup_staging(outcome, plan, staging_id, created);
+    if cancelled {
+        outcome.cancelled = true;
+        outcome.message = cancelled_message.to_string();
+        outcome.detail = error.clone();
+        let _ = journal.save("cancelled", &format!("error={}", error));
+        return;
+    }
+    fail_transfer(outcome, journal, message.to_string(), error, "failed");
+}
+
 pub fn execute(plan: &Plan, sink: Option<&dyn Sink>, faults: &Faults) -> Outcome {
     let mut outcome = Outcome::default();
     if !plan.valid {
@@ -1793,12 +1836,7 @@ pub fn execute(plan: &Plan, sink: Option<&dyn Sink>, faults: &Faults) -> Outcome
         return outcome;
     }
 
-    let fail = |outcome: &mut Outcome, journal: &Journal, message: String, detail: String, state: &str| {
-        outcome.ok = false;
-        outcome.message = message;
-        outcome.detail = detail.clone();
-        let _ = journal.save(state, &format!("error={}", detail));
-    };
+    let fail = fail_transfer;
 
     // Preflight: can we create a directory symlink next to the source?
     ctx.phase = Phase::Validate;
@@ -1840,16 +1878,10 @@ pub fn execute(plan: &Plan, sink: Option<&dyn Sink>, faults: &Faults) -> Outcome
     ctx.report(true);
     let mut entries: Vec<Entry> = Vec::new();
     if let Err(error) = scan_dir(&plan.source, "", 0, &mut entries, &mut ctx) {
-        cleanup_staging(&mut outcome, plan, staging_id, &created);
-        if ctx.cancelled {
-            outcome.cancelled = true;
-            outcome.message = "Отменено до изменения исходной папки. Оригинал на месте.".into();
-            outcome.detail = error.clone();
-            let _ = journal.save("cancelled", &format!("error={}", error));
-            return outcome;
-        }
-        fail(&mut outcome, &journal, "Перенос остановлен до копирования: неподдерживаемые объекты. Оригинал не изменён.".into(),
-             error, "failed");
+        stop_before_publish(&mut outcome, &journal, plan, staging_id, &created, ctx.cancelled,
+            "Отменено до изменения исходной папки. Оригинал на месте.",
+            "Перенос остановлен до копирования: неподдерживаемые объекты. Оригинал не изменён.",
+            error);
         return outcome;
     }
     build_hardlink_groups(&mut entries);
@@ -1953,15 +1985,10 @@ pub fn execute(plan: &Plan, sink: Option<&dyn Sink>, faults: &Faults) -> Outcome
     ctx.files_done = 0;
     ctx.report(true);
     if let Err(error) = copy_tree(plan, &mut entries, &mut ctx, faults, &caps, &mut created) {
-        cleanup_staging(&mut outcome, plan, staging_id, &created);
-        if ctx.cancelled {
-            outcome.cancelled = true;
-            outcome.message = "Отменено до изменения исходной папки. Оригинал на месте.".into();
-            outcome.detail = error.clone();
-            let _ = journal.save("cancelled", &format!("error={}", error));
-            return outcome;
-        }
-        fail(&mut outcome, &journal, "Копирование не завершено. Оригинал не изменён.".into(), error, "failed");
+        stop_before_publish(&mut outcome, &journal, plan, staging_id, &created, ctx.cancelled,
+            "Отменено до изменения исходной папки. Оригинал на месте.",
+            "Копирование не завершено. Оригинал не изменён.",
+            error);
         return outcome;
     }
 
@@ -1983,15 +2010,10 @@ pub fn execute(plan: &Plan, sink: Option<&dyn Sink>, faults: &Faults) -> Outcome
     ctx.files_done = 0;
     ctx.report(true);
     if let Err(error) = verify_tree(&plan.staging, &entries, &mut ctx, &caps) {
-        if ctx.cancelled {
-            cleanup_staging(&mut outcome, plan, staging_id, &created);
-            outcome.cancelled = true;
-            outcome.message = "Отменено во время сверки. Оригинал на месте.".into();
-            let _ = journal.save("cancelled", &format!("error={}", error));
-            return outcome;
-        }
-        cleanup_staging(&mut outcome, plan, staging_id, &created);
-        fail(&mut outcome, &journal, "Сверка копии не прошла. Оригинал не изменён.".into(), error, "failed");
+        stop_before_publish(&mut outcome, &journal, plan, staging_id, &created, ctx.cancelled,
+            "Отменено во время сверки. Оригинал на месте.",
+            "Сверка копии не прошла. Оригинал не изменён.",
+            error);
         return outcome;
     }
     if faults.verify_mismatch {
@@ -2000,15 +2022,10 @@ pub fn execute(plan: &Plan, sink: Option<&dyn Sink>, faults: &Faults) -> Outcome
         return outcome;
     }
     if let Err(error) = verify_source_unchanged(plan, &entries, &mut ctx) {
-        cleanup_staging(&mut outcome, plan, staging_id, &created);
-        if ctx.cancelled {
-            outcome.cancelled = true;
-            outcome.message = "Отменено во время повторной проверки. Оригинал на месте.".into();
-            outcome.detail = error.clone();
-            let _ = journal.save("cancelled", &format!("error={}", error));
-            return outcome;
-        }
-        fail(&mut outcome, &journal, "Исходная папка изменилась во время переноса. Оригинал не тронут.".into(), error, "failed");
+        stop_before_publish(&mut outcome, &journal, plan, staging_id, &created, ctx.cancelled,
+            "Отменено во время повторной проверки. Оригинал на месте.",
+            "Исходная папка изменилась во время переноса. Оригинал не тронут.",
+            error);
         return outcome;
     }
     // Cancellation is honoured up to this boundary and never after it: once the name starts
@@ -2017,6 +2034,7 @@ pub fn execute(plan: &Plan, sink: Option<&dyn Sink>, faults: &Faults) -> Outcome
         cleanup_staging(&mut outcome, plan, staging_id, &created);
         outcome.cancelled = true;
         outcome.message = "Отменено до переключения. Оригинал на месте.".into();
+        outcome.detail = "Отменено пользователем".into();
         let _ = journal.save("cancelled", "cancelled before publish");
         return outcome;
     }

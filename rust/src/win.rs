@@ -603,7 +603,7 @@ fn parse_reparse(buffer: &[u8]) -> Result<Reparse, u32> {
     if total > buffer.len() {
         return Err(INVALID_DATA);
     }
-    let (base, substitute, relative) = if tag == IO_REPARSE_TAG_SYMLINK {
+    let (substitute, relative) = if tag == IO_REPARSE_TAG_SYMLINK {
         // Tag header: 4 offsets/lengths (8 bytes) + flags (4 bytes).
         if total < 20 {
             return Err(INVALID_DATA);
@@ -611,7 +611,7 @@ fn parse_reparse(buffer: &[u8]) -> Result<Reparse, u32> {
         let offset = u16::from_le_bytes([buffer[8], buffer[9]]) as usize;
         let length = u16::from_le_bytes([buffer[10], buffer[11]]) as usize;
         let flags = u32::from_le_bytes([buffer[16], buffer[17], buffer[18], buffer[19]]);
-        (20usize, read_unicode(&buffer[..total], 20, offset, length)?, (flags & 1) != 0)
+        (read_unicode(&buffer[..total], 20, offset, length)?, (flags & 1) != 0)
     } else if tag == IO_REPARSE_TAG_MOUNT_POINT {
         // Tag header: 4 offsets/lengths (8 bytes), no flags.
         if total < 16 {
@@ -619,11 +619,10 @@ fn parse_reparse(buffer: &[u8]) -> Result<Reparse, u32> {
         }
         let offset = u16::from_le_bytes([buffer[8], buffer[9]]) as usize;
         let length = u16::from_le_bytes([buffer[10], buffer[11]]) as usize;
-        (16usize, read_unicode(&buffer[..total], 16, offset, length)?, false)
+        (read_unicode(&buffer[..total], 16, offset, length)?, false)
     } else {
         return Err(INVALID_DATA);
     };
-    let _ = base;
     Ok(Reparse { tag, substitute, relative, raw: buffer[..total].to_vec() })
 }
 
@@ -731,7 +730,30 @@ fn acl_signature_from(acl: Pacl) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-fn local_dacl(path: &str) -> Option<(Pacl, PSECURITY_DESCRIPTOR, bool)> {
+/// A DACL read from a path together with the security descriptor that owns its memory. The
+/// descriptor is released when the value is dropped, so no caller has to remember `LocalFree` and
+/// an early return cannot leak it.
+struct OwnedDacl {
+    acl: Pacl,
+    descriptor: PSECURITY_DESCRIPTOR,
+    protected: bool,
+}
+
+impl OwnedDacl {
+    fn acl(&self) -> Pacl {
+        self.acl
+    }
+}
+
+impl Drop for OwnedDacl {
+    fn drop(&mut self) {
+        if !self.descriptor.is_null() {
+            unsafe { LocalFree(self.descriptor as *mut _) };
+        }
+    }
+}
+
+fn local_dacl(path: &str) -> Option<OwnedDacl> {
     let name = api(path);
     let mut acl: Pacl = std::ptr::null_mut();
     let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
@@ -750,7 +772,7 @@ fn local_dacl(path: &str) -> Option<(Pacl, PSECURITY_DESCRIPTOR, bool)> {
             protected = (control & SE_DACL_PROTECTED) != 0;
         }
     }
-    Some((acl, descriptor, protected))
+    Some(OwnedDacl { acl, descriptor, protected })
 }
 
 /// Builds a protected copy of a DACL in an aligned buffer and returns it with the storage that
@@ -796,18 +818,15 @@ fn protected_copy(acl: Pacl) -> Option<Vec<u32>> {
 }
 
 pub fn acl_signature(path: &str) -> Option<String> {
-    let (acl, descriptor, _) = local_dacl(path)?;
-    let signature = acl_signature_from(acl);
-    unsafe {
-        LocalFree(descriptor as *mut _);
-    }
-    Some(signature)
+    let descriptor = local_dacl(path)?;
+    Some(acl_signature_from(descriptor.acl()))
 }
 
 /// True when the DACL carries at least one ACE that was set explicitly rather than inherited.
 /// Returns `None` when the DACL cannot be read: "unknown" must never look like "nothing to lose".
 pub fn acl_has_explicit(path: &str) -> Option<bool> {
-    let (acl, descriptor, _) = local_dacl(path)?;
+    let descriptor = local_dacl(path)?;
+    let acl = descriptor.acl();
     let mut explicit = false;
     let mut readable = true;
     if !acl.is_null() {
@@ -833,9 +852,6 @@ pub fn acl_has_explicit(path: &str) -> Option<bool> {
         } else {
             readable = false;
         }
-    }
-    unsafe {
-        LocalFree(descriptor as *mut _);
     }
     if readable {
         Some(explicit)
@@ -864,7 +880,8 @@ fn set_handle_dacl(source_acl: Pacl, handle: HANDLE) -> bool {
 }
 
 pub fn apply_acl(source: &str, target: &str) -> bool {
-    let Some((acl, descriptor, _)) = local_dacl(source) else { return false };
+    let Some(descriptor) = local_dacl(source) else { return false };
+    let acl = descriptor.acl();
     let result = unsafe {
         if acl.is_null() {
             let mut target_name = api(target);
@@ -874,10 +891,7 @@ pub fn apply_acl(source: &str, target: &str) -> bool {
                                   std::ptr::null_mut())
         } else {
             match protected_copy(acl) {
-                None => {
-                    LocalFree(descriptor as *mut _);
-                    return false;
-                }
+                None => return false,
                 Some(storage) => {
                     let mut target_name = api(target);
                     SetNamedSecurityInfoW(target_name.as_mut_ptr(), SE_FILE_OBJECT,
@@ -888,24 +902,18 @@ pub fn apply_acl(source: &str, target: &str) -> bool {
             }
         }
     };
-    unsafe { LocalFree(descriptor as *mut _) };
     result == ERROR_SUCCESS as u32
 }
 
 /// Applies the source DACL to an already open target handle. Used while the new file is still held
 /// exclusively, so the data is never readable with the inherited (possibly wider) rights.
 fn copy_dacl_to_handle(source: &str, target: HANDLE) -> bool {
-    let Some((acl, descriptor, _)) = local_dacl(source) else { return false };
-    let applied = set_handle_dacl(acl, target);
-    unsafe { LocalFree(descriptor as *mut _) };
-    applied
+    let Some(descriptor) = local_dacl(source) else { return false };
+    set_handle_dacl(descriptor.acl(), target)
 }
 
 pub fn dacl_protected(path: &str) -> bool {
-    local_dacl(path).map(|(_, descriptor, protected)| {
-        unsafe { LocalFree(descriptor as *mut _) };
-        protected
-    }).unwrap_or(false)
+    local_dacl(path).map(|descriptor| descriptor.protected).unwrap_or(false)
 }
 
 pub fn volume_root(path: &str) -> Option<String> {
