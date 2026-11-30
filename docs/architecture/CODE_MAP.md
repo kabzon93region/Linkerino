@@ -1,13 +1,13 @@
 # Карта кода: Linkerino
 
-Обновлено: 2026-11-30 (версии 1.1 и 2.3.5). Источник истины — код; карта помогает навигации.
+Обновлено: 2026-11-30 (версии 1.1 и 2.3.6). Источник истины — код; карта помогает навигации.
 
 ## Версия 2.x на Rust
 
 | Файл | Ответственность |
 |---|---|
-| `rust/Cargo.toml` | Пакет `linkerino` 2.3.5: `[lib]` + бинарник `Linkerino`, `build.rs`, release-профиль `opt-level="z"`, LTO, `panic=abort`, strip; в `windows-sys` включён `Win32_Globalization` для `CompareStringOrdinal` |
-| `rust/build.rs` | Ресурсы Windows через `winres`: иконка из `assets/linkerino.ico`, `ProductName`, `FileDescription`, версия из `Cargo.toml` (2.3.5) |
+| `rust/Cargo.toml` | Пакет `linkerino` 2.3.6: `[lib]` + бинарник `Linkerino`, `build.rs`, release-профиль `opt-level="z"`, LTO, `panic=abort`, strip; в `windows-sys` включён `Win32_Globalization` для `CompareStringOrdinal` |
+| `rust/build.rs` | Ресурсы Windows через `winres`: иконка из `assets/linkerino.ico`, `ProductName`, `FileDescription`, версия из `Cargo.toml` (2.3.6) |
 | `rust/assets/` | `linkerino.ico` (16–256), `linkerino-256.png` для окна, `linkerino-1024.png` — исходник |
 | `.cargo/config.toml` | `+crt-static` для x86_64-pc-windows-msvc: CRT вкомпилирован, Visual C++ Redistributable не нужен |
 | `rust/src/lib.rs` | Точка сборки библиотеки: `pub mod engine; pub mod win;` |
@@ -41,7 +41,7 @@
 - Цена гарантии 2.3.2: очистка читает опубликованную копию дважды — полная сверка до первого удаления и повторная проверка каждого объекта перед удалением его пары в резерве. Это осознанный обмен: скорость очистки против гарантии, что проверенные данные не исчезнут. Замер на том же стенде (4000×1 КиБ + 4×8 МиБ, `scripts/bench-rust.ps1 -Runs 3`): медиана 33,8 с, прогоны 34,0 / 30,8 / 33,8 с против медианы 30,2 с до изменения; машина во время замера была занята другой работой, поэтому разница порядка 10 % считается оценкой сверху.
 - `basic_move` требует удаления резерва после успеха; `flush_failure_keeps_the_backup` подтверждает ветку «запись не подтверждена»; `plan_is_revalidated_before_any_change` — что подменённая по тому же пути папка не трогается; `interrupted_transfer_keeps_a_journal`, `successful_transfer_leaves_no_journal` и `unreadable_and_kept_backup_journals_are_reported` — состояния журнала и его нечитаемость.
 - `scripts/smoke-rust.ps1`: CLI (`--help`, `--version`, `--plan`, `--transfer --json`, `--journals`, коды 2 для ошибок), перенос через `--transfer`, ссылка и данные на месте, окно создаётся и закрывается, три снимка окна сохраняются.
-- Сборка release: `rust\target\release\Linkerino.exe`, 3 379 200 байт (≈3,2 МБ) локально; артефакт CI собирается в том же профиле и отличается на несколько килобайт, без импорта `VCRUNTIME140.dll` (статический CRT). Иконка и сведения о версии встроены в EXE, окно получает ту же иконку.
+- Сборка release: `rust\target\release\Linkerino.exe`, 3 378 688 байт (≈3,2 МБ) локально; артефакт CI собирается в том же профиле и отличается на несколько килобайт, без импорта `VCRUNTIME140.dll` (статический CRT). Иконка и сведения о версии встроены в EXE, окно получает ту же иконку.
 
 ### Не проверено на Rust
 
@@ -56,8 +56,8 @@
 |---|---|
 | `src/win_util.h/.cpp` | RAII `Handle`, пути (канонизация через `GetFinalPathNameByHandleW`, UNC и `\\?\`), сравнение через `CompareStringOrdinal`, проверка тома, определение возможностей ФС (`ProbeFilesystem`), создание ссылок, лог, папка журналов, `ExePath` (объявлен в заголовке и используется и логом, и перезапуском с правами) |
 | `src/engine.h` | Публичные типы: `Phase`, `Progress`, `ProgressSink`, `Plan`, `Faults`, `Outcome`; функции `BuildPlan`, `Execute`, `FindUnfinishedJournals`, `ReadJournalText`, `PhaseText` |
-| `src/engine.cpp` | Снимок дерева, ссылки/junction/жёсткие ссылки, копирование, сверка (включая `VerifyStreams`), публикация, удаление, журнал. Внутренние типы: `Entry`, `EntryStream`, `ReparseInfo`, `FindHandle`, `Sha256`, `ExplicitAcl`, `CopyContext`, `DestinationOptions` |
-| `src/main_win32.cpp` | Окно Win32, выбор папок, рабочий поток переноса, отдельный поток предпросмотра (проверка путей не блокирует окно), прогресс/результат, перезапуск с правами администратора |
+| `src/engine.cpp` | Снимок дерева, ссылки/junction/жёсткие ссылки, копирование, сверка (включая `VerifyStreams`), публикация, удаление, журнал; `FindUnfinishedJournals` показывает незавершённые записи, случаи «данные в двух местах» и нечитаемые записи (`failed`/`cancelled` остаются на диске, но не мешают). Внутренние типы: `Entry`, `EntryStream`, `ReparseInfo`, `FindHandle`, `Sha256`, `ExplicitAcl`, `CopyContext`, `DestinationOptions` |
+| `src/main_win32.cpp` | Окно Win32, выбор папок, рабочий поток переноса, отдельный поток предпросмотра (проверка путей не блокирует окно; при закрытии окно скрывается сразу, поток останавливается через `CancelSynchronousIo` и ждётся не дольше двух секунд), прогресс/результат, перезапуск с правами администратора |
 | `src/tests/test_main.cpp` | 29 сценариев, 139 проверок; пропуск 77 без прав на ссылку и на сброс тома |
 | `scripts/gui-smoke.ps1` | Сквозной оконный сценарий (можно задать свои источник и назначение) |
 | `scripts/gui-no-rights.ps1` | Работа без прав администратора: отказ, предложение перезапуска |

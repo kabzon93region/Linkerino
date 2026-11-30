@@ -999,6 +999,30 @@ void TestLongPathWithLinks() {
     RemoveTree(root);
 }
 
+/// Every journal file in the journal folder, whatever it says. The tests remove only the files that
+/// appeared while they ran, and a finished record must be cleaned up just like an unfinished one.
+std::vector<std::wstring> FindAllJournals() {
+    std::vector<std::wstring> result;
+    const std::wstring dir = JournalDirectory();
+    if (dir.empty()) {
+        return result;
+    }
+    WIN32_FIND_DATAW data = {};
+    HANDLE find = FindFirstFileExW(ApiPath(JoinPath(dir, L"journal-*.txt")).c_str(), FindExInfoBasic, &data,
+                                   FindExSearchNameMatch, nullptr, 0);
+    if (find == INVALID_HANDLE_VALUE) {
+        return result;
+    }
+    do {
+        if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+            result.push_back(JoinPath(dir, data.cFileName));
+        }
+    } while (FindNextFileW(find, &data));
+    FindClose(find);
+    std::sort(result.begin(), result.end());
+    return result;
+}
+
 void TestJournalWritten() {
     std::wprintf(L"journal keeps recovery data\n");
     const std::wstring root = TempRoot();
@@ -1013,7 +1037,7 @@ void TestJournalWritten() {
     faults.link_failure = true;
     Execute(plan, nullptr, faults);
     std::wstring newest;
-    for (const std::wstring& path : FindUnfinishedJournals()) {
+    for (const std::wstring& path : FindAllJournals()) {
         if (g_journals_before.find(path) == g_journals_before.end()) {
             newest = path;
         }
@@ -1027,7 +1051,7 @@ void TestJournalWritten() {
 }
 
 void TestJournalsCleanup() {
-    const std::vector<std::wstring> now = FindUnfinishedJournals();
+    const std::vector<std::wstring> now = FindAllJournals();
     for (const std::wstring& path : now) {
         if (g_journals_before.find(path) == g_journals_before.end()) {
             DeleteFileW(ApiPath(path).c_str());
@@ -1041,7 +1065,7 @@ int wmain() {
     SetConsoleOutputCP(CP_UTF8);
     std::wprintf(L"Linkerino engine tests\n");
     g_journals_before.clear();
-    for (const std::wstring& path : FindUnfinishedJournals()) {
+    for (const std::wstring& path : FindAllJournals()) {
         g_journals_before.insert(path);
     }
     const std::wstring probe_root = TempRoot();

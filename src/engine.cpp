@@ -2169,6 +2169,47 @@ Outcome Execute(const Plan& plan, ProgressSink* sink, const Faults& faults) {
     LogLine(L"OK source=" + plan.source + L" dest=" + plan.dest_final);
     return outcome;
 }
+namespace {
+
+/// States that mean "look at this folder": the transfer did not finish, or it finished with the
+/// data left in two places. `failed` and `cancelled` are finished outcomes — the original is in
+/// place and the message was shown once — so they stay on disk without nagging at every start.
+bool JournalNeedsAttention(const std::wstring& text) {
+    static const wchar_t* kStates[] = {
+        L"start",       L"copying",     L"verified",
+        L"published",   L"backup",      L"linking",
+        L"linked",      L"cleanup-partial",
+        L"cleanup-skipped", L"cleanup-skipped-durability", L"cleanup-skipped-metadata",
+        L"link-lost",   L"relink-failed", L"relink-failed-leftover",
+    };
+    // The state is a line of its own at the start of a line: a file that cannot be read, has no
+    // such line or has an empty one is reported, because it may describe a transfer that stopped.
+    const std::size_t marker = text.find(L"state=");
+    if (marker == std::wstring::npos || (marker != 0 && text[marker - 1] != L'\n')) {
+        return true;
+    }
+    std::size_t start = marker + std::wstring(L"state=").size();
+    std::size_t end = text.find(L'\n', start);
+    if (end == std::wstring::npos) {
+        end = text.size();
+    }
+    std::wstring state = text.substr(start, end - start);
+    while (!state.empty() && (state.back() == L'\r' || state.back() == L' ')) {
+        state.pop_back();
+    }
+    if (state.empty()) {
+        return true;
+    }
+    for (const wchar_t* known : kStates) {
+        if (state == known) {
+            return true;
+        }
+    }
+    return false;
+}
+
+}  // namespace
+
 std::vector<std::wstring> FindUnfinishedJournals() {
     std::vector<std::wstring> result;
     const std::wstring dir = JournalDirectory();
@@ -2183,7 +2224,10 @@ std::vector<std::wstring> FindUnfinishedJournals() {
     }
     do {
         if ((find_data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-            result.push_back(JoinPath(dir, find_data.cFileName));
+            const std::wstring path = JoinPath(dir, find_data.cFileName);
+            if (JournalNeedsAttention(ReadJournalText(path))) {
+                result.push_back(path);
+            }
         }
     } while (FindNextFileW(find.get(), &find_data));
     std::sort(result.begin(), result.end());

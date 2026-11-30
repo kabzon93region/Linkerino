@@ -257,14 +257,21 @@ void StartTransfer(HWND window) {
 
 std::wstring JournalStateText(const std::wstring& path) {
     const std::wstring text = ReadJournalText(path);
-    const std::size_t begin = text.find(L"state=");
-    if (begin == std::wstring::npos) {
+    const std::size_t marker = text.find(L"state=");
+    if (marker == std::wstring::npos) {
         return std::wstring();
     }
-    const std::size_t line_end = text.find(L"\r\n", begin);
-    const std::size_t length =
-        line_end == std::wstring::npos ? std::wstring::npos : line_end - begin - std::wstring(L"state=").size();
-    return text.substr(begin + std::wstring(L"state=").size(), length);
+    const std::size_t start = marker + std::wstring(L"state=").size();
+    // Both builds share the journal folder, and they do not have to agree on the line ending.
+    std::size_t end = text.find(L'\n', start);
+    if (end == std::wstring::npos) {
+        end = text.size();
+    }
+    std::wstring state = text.substr(start, end - start);
+    while (!state.empty() && (state.back() == L'\r' || state.back() == L' ')) {
+        state.pop_back();
+    }
+    return state;
 }
 
 void ShowJournals(HWND window) {
@@ -541,16 +548,31 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
                             L"Идёт перенос", MB_OK | MB_ICONINFORMATION);
                 return 0;
             }
+            // The check of the paths may still be waiting for an unreachable network folder. The
+            // window disappears at once; the worker is then asked to stop and the process ends as
+            // soon as it answers, so nobody waits for the disk to time out.
+            ShowWindow(window, SW_HIDE);
             DestroyWindow(window);
             return 0;
         case WM_DESTROY:
             // The preview worker must be gone before the window handle and the controls are: it
-            // only reads a copy of the text and posts its answer back.
+            // only reads a copy of the text and stores its answer, and nothing it holds belongs to
+            // the window.
             g_preview_stop.store(true);
             if (g_preview_event != nullptr) {
                 SetEvent(g_preview_event);
             }
             if (g_preview_thread.joinable()) {
+                // A pending request on a dead network path can ignore the stop flag for a long time:
+                // cancel its synchronous calls, then give it a moment to return.
+                CancelSynchronousIo(g_preview_thread.native_handle());
+                const DWORD finished = WaitForSingleObject(g_preview_thread.native_handle(), 2000);
+                if (finished != WAIT_OBJECT_0) {
+                    // Nothing is left to save — the transfer is not running — and the worker may be
+                    // blocked in the system for minutes. Ending the process is better than keeping
+                    // an invisible window owner around or tearing down its state under the thread.
+                    ExitProcess(0);
+                }
                 g_preview_thread.join();
             }
             if (g_preview_event != nullptr) {
