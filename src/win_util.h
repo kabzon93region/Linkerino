@@ -64,10 +64,11 @@ DWORD PathAttributes(const std::wstring& plain);
 std::wstring CanonicalPath(const std::wstring& plain, DWORD* error);
 bool PathsEqual(const std::wstring& a, const std::wstring& b);
 bool IsUnderOrEqual(const std::wstring& child, const std::wstring& parent);
-bool IsLocalNtfs(const std::wstring& plain, std::wstring& error);
 std::wstring VolumeRootOf(const std::wstring& plain);
 std::wstring NewGuidString();
 std::uint64_t FileTimeToU64(const FILETIME& value);
+/// Full path of the running executable, empty when Windows cannot report it.
+std::wstring ExePath();
 std::wstring ExeDirectory();
 void LogLine(const std::wstring& line);
 std::wstring JournalDirectory();

@@ -3,7 +3,6 @@
 #include <aclapi.h>
 #include <bcrypt.h>
 #include <knownfolders.h>
-#include <sddl.h>
 #include <shellapi.h>
 #include <shlobj.h>
 
@@ -16,21 +15,6 @@ namespace {
 std::mutex g_log_mutex;
 std::wstring g_log_path;
 bool g_log_ready = false;
-
-std::wstring ExePath() {
-    std::wstring buffer(MAX_PATH, L'\0');
-    for (;;) {
-        const DWORD length = GetModuleFileNameW(nullptr, &buffer[0], static_cast<DWORD>(buffer.size()));
-        if (length == 0) {
-            return std::wstring();
-        }
-        if (length < buffer.size()) {
-            buffer.resize(length);
-            return buffer;
-        }
-        buffer.resize(buffer.size() * 2);
-    }
-}
 
 bool AppendUtf8(const std::wstring& path, const std::wstring& text) {
     Handle file(CreateFileW(ApiPath(path).c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS,
@@ -62,6 +46,21 @@ void InitLogLocked() {
 }
 
 }  // namespace
+
+std::wstring ExePath() {
+    std::wstring buffer(MAX_PATH, L'\0');
+    for (;;) {
+        const DWORD length = GetModuleFileNameW(nullptr, &buffer[0], static_cast<DWORD>(buffer.size()));
+        if (length == 0) {
+            return std::wstring();
+        }
+        if (length < buffer.size()) {
+            buffer.resize(length);
+            return buffer;
+        }
+        buffer.resize(buffer.size() * 2);
+    }
+}
 
 std::wstring Win32ErrorText(DWORD code) {
     wchar_t* buffer = nullptr;
@@ -274,23 +273,8 @@ bool CheckVolumeSupported(const std::wstring& plain, std::wstring& error) {
     return true;
 }
 
-std::wstring DaclToSddl(PSECURITY_DESCRIPTOR descriptor) {
-    if (descriptor == nullptr) {
-        return std::wstring();
-    }
-    LPWSTR text = nullptr;
-    if (!ConvertSecurityDescriptorToStringSecurityDescriptorW(descriptor, SDDL_REVISION_1, DACL_SECURITY_INFORMATION,
-                                                              &text, nullptr)) {
-        return std::wstring();
-    }
-    std::wstring result(text != nullptr ? text : L"");
-    if (text != nullptr) {
-        LocalFree(text);
-    }
-    return result;
-}
-
-FsCapabilities ProbeFilesystem(const std::wstring& parent, std::wstring& error) {    FsCapabilities caps;
+FsCapabilities ProbeFilesystem(const std::wstring& parent, std::wstring& error) {
+    FsCapabilities caps;
     error.clear();
     const std::wstring root = VolumeRootOf(parent);
     if (root.empty()) {
@@ -349,10 +333,10 @@ FsCapabilities ProbeFilesystem(const std::wstring& parent, std::wstring& error) 
             if (reader.valid()) {
                 char buffer[8] = {0};
                 DWORD read = 0;
-                caps.supports_streams =
                 caps.supports_streams = wrote != FALSE &&
                                         ReadFile(reader.get(), buffer, 5, &read, nullptr) != FALSE && read == 5 &&
                                         memcmp(buffer, payload, 5) == 0;
+            }
         }
     }
 
@@ -448,7 +432,6 @@ FsCapabilities ProbeFilesystem(const std::wstring& parent, std::wstring& error) 
                 }
             }
             RemoveDirectoryW(ApiPath(probe_dir).c_str());
-        }
         }
     }
 

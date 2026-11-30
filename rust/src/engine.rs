@@ -1079,6 +1079,33 @@ fn verify_reparse(root: &str, entry: &Entry) -> Result<(), String> {
     Ok(())
 }
 
+/// Compares the streams of one object with the ones recorded at scan time and re-reads every hash.
+/// A file and a folder carry the same kind of streams but are named differently in the report, so
+/// the messages are chosen by `is_dir`.
+fn verify_streams(path: &str, expected: &[StreamInfo], is_dir: bool, ctx: &mut Ctx) -> Result<(), String> {
+    let actual = list_streams(path)?;
+    let (length_text, names_text) = if is_dir {
+        ("Набор потоков каталога не совпадает", "Имена потоков каталога не совпадают")
+    } else {
+        ("Набор потоков файла не совпадает", "Имена потоков файла не совпадают")
+    };
+    match stream_diff(&actual, expected) {
+        StreamDiff::Same => {}
+        StreamDiff::Length => return Err(format!("{}: {}", length_text, path)),
+        StreamDiff::Names => return Err(format!("{}: {}", names_text, path)),
+    }
+    for stream in expected {
+        let stream_file = stream_path(path, &stream.name);
+        let hash =
+            hash_file(&stream_file, ctx).map_err(|error| format!("Ошибка сверки потока {}: {}", stream_file, error))?;
+        if hash != stream.hash {
+            let text = if is_dir { "Содержимое потока каталога не совпадает" } else { "Содержимое потока не совпадает" };
+            return Err(format!("{}: {}", text, stream_file));
+        }
+    }
+    Ok(())
+}
+
 fn verify_entry(root: &str, entry: &Entry, ctx: &mut Ctx, caps: &Caps) -> Result<(), String> {
     let plain = win::join(root, &entry.rel);
     if entry.reparse.is_some() {
@@ -1116,19 +1143,7 @@ fn verify_entry(root: &str, entry: &Entry, ctx: &mut Ctx, caps: &Caps) -> Result
             return Err(format!("Содержимое файла не совпадает: {}", plain));
         }
         if caps.streams {
-            let actual = list_streams(&plain)?;
-            match stream_diff(&actual, &entry.streams) {
-                StreamDiff::Same => {}
-                StreamDiff::Length => return Err(format!("Набор потоков файла не совпадает: {}", plain)),
-                StreamDiff::Names => return Err(format!("Имена потоков файла не совпадают: {}", plain)),
-            }
-            for stream in entry.streams.iter() {
-                let path = stream_path(&plain, &stream.name);
-                let hash = hash_file(&path, ctx).map_err(|e| format!("Ошибка сверки потока {}: {}", path, e))?;
-                if hash != stream.hash {
-                    return Err(format!("Содержимое потока не совпадает: {}", path));
-                }
-            }
+            verify_streams(&plain, &entry.streams, false, ctx)?;
         }
     } else {
         // Directory attributes are compared where the filesystem keeps them; the read-only flag is
@@ -1137,19 +1152,7 @@ fn verify_entry(root: &str, entry: &Entry, ctx: &mut Ctx, caps: &Caps) -> Result
             return Err(format!("Атрибуты каталога не совпадают: {}", plain));
         }
         if caps.dir_streams {
-            let actual = list_streams(&plain)?;
-            match stream_diff(&actual, &entry.streams) {
-                StreamDiff::Same => {}
-                StreamDiff::Length => return Err(format!("Набор потоков каталога не совпадает: {}", plain)),
-                StreamDiff::Names => return Err(format!("Имена потоков каталога не совпадают: {}", plain)),
-            }
-            for stream in entry.streams.iter() {
-                let path = stream_path(&plain, &stream.name);
-                let hash = hash_file(&path, ctx).map_err(|e| format!("Ошибка сверки потока {}: {}", path, e))?;
-                if hash != stream.hash {
-                    return Err(format!("Содержимое потока каталога не совпадает: {}", path));
-                }
-            }
+            verify_streams(&plain, &entry.streams, true, ctx)?;
         }
         if !times_match(info.modified, entry.modified, caps.tolerance_ms)
             || (caps.check_created && !times_match(info.created, entry.created, caps.tolerance_ms))

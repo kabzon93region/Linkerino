@@ -1014,6 +1014,35 @@ bool VerifyReparse(const std::wstring& root, const Entry& entry, std::wstring& e
     return true;
 }
 
+/// Compares the named streams of one object with the ones recorded at scan time and re-reads every
+/// hash. A file and a folder carry the same kind of streams but are named differently in the report,
+/// so the texts are chosen by `is_dir`.
+bool VerifyStreams(const std::wstring& plain, const Entry& entry, bool is_dir, CopyContext& context,
+                   std::wstring& error) {
+    std::vector<EntryStream> streams;
+    if (!EnumNamedStreams(plain, streams, error)) {
+        return false;
+    }
+    if (streams.size() != entry.streams.size()) {
+        return Fail(error, (is_dir ? L"Набор потоков каталога не совпадает: " : L"Набор потоков файла не совпадает: ") +
+                               plain);
+    }
+    for (std::size_t index = 0; index < streams.size(); ++index) {
+        const std::wstring suffix = StreamSuffix(entry.streams[index].name);
+        std::wstring stream_hash;
+        if (!HashFile(plain + suffix, stream_hash, error)) {
+            return false;
+        }
+        if (stream_hash != entry.streams[index].hash) {
+            return Fail(error, (is_dir ? L"Содержимое потока каталога не совпадает: " : L"Содержимое потока не совпадает: ") +
+                                   plain + suffix);
+        }
+        context.bytes_done += entry.streams[index].size;
+        context.Report();
+    }
+    return true;
+}
+
 bool VerifyEntry(const std::wstring& root, const Entry& entry, CopyContext& context, const DestinationOptions& options,
                  std::wstring& error) {
     const std::wstring plain = entry.rel.empty() ? root : JoinPath(root, entry.rel);
@@ -1061,46 +1090,14 @@ bool VerifyEntry(const std::wstring& root, const Entry& entry, CopyContext& cont
         context.bytes_done += entry.size;
         context.Report();
         if (options.copy_streams) {
-            std::vector<EntryStream> streams;
-            if (!EnumNamedStreams(plain, streams, error)) {
+            if (!VerifyStreams(plain, entry, false, context, error)) {
                 return false;
-            }
-            if (streams.size() != entry.streams.size()) {
-                return Fail(error, L"Набор потоков файла не совпадает: " + plain);
-            }
-            for (std::size_t index = 0; index < streams.size(); ++index) {
-                const std::wstring suffix = StreamSuffix(entry.streams[index].name);
-                std::wstring stream_hash;
-                if (!HashFile(plain + suffix, stream_hash, error)) {
-                    return false;
-                }
-                if (stream_hash != entry.streams[index].hash) {
-                    return Fail(error, L"Содержимое потока не совпадает: " + plain + suffix);
-                }
-                context.bytes_done += entry.streams[index].size;
-                context.Report();
             }
         }
     } else {
         if (options.copy_dir_streams) {
-            std::vector<EntryStream> streams;
-            if (!EnumNamedStreams(plain, streams, error)) {
+            if (!VerifyStreams(plain, entry, true, context, error)) {
                 return false;
-            }
-            if (streams.size() != entry.streams.size()) {
-                return Fail(error, L"Набор потоков каталога не совпадает: " + plain);
-            }
-            for (std::size_t index = 0; index < streams.size(); ++index) {
-                const std::wstring suffix = StreamSuffix(entry.streams[index].name);
-                std::wstring stream_hash;
-                if (!HashFile(plain + suffix, stream_hash, error)) {
-                    return false;
-                }
-                if (stream_hash != entry.streams[index].hash) {
-                    return Fail(error, L"Содержимое потока каталога не совпадает: " + plain + suffix);
-                }
-                context.bytes_done += entry.streams[index].size;
-                context.Report();
             }
         }
         if (!TimesMatch(actual.modified, entry.modified, options.time_tolerance_ms) ||

@@ -1367,16 +1367,24 @@ fn run_journals(json: bool) -> i32 {
     EXIT_OK
 }
 
-fn run_plan(source: &str, dest: &str, flags: &CliFlags) -> i32 {
+/// Builds the plan for a command and reports a refusal the same way in every command: a JSON line
+/// on stdout with `--json`, the reason on stderr otherwise. `None` means the command must stop with
+/// the failure exit code.
+fn plan_or_report(source: &str, dest: &str, flags: &CliFlags) -> Option<engine::Plan> {
     let plan = engine::build_plan(source, dest);
-    if !plan.valid {
-        if flags.json {
-            cli_out(&format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&plan.error)));
-        } else {
-            cli_err(&plan.error);
-        }
-        return EXIT_FAILED;
+    if plan.valid {
+        return Some(plan);
     }
+    if flags.json {
+        cli_out(&format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&plan.error)));
+    } else {
+        cli_err(&plan.error);
+    }
+    None
+}
+
+fn run_plan(source: &str, dest: &str, flags: &CliFlags) -> i32 {
+    let Some(plan) = plan_or_report(source, dest, flags) else { return EXIT_FAILED };
     if flags.json {
         cli_out(&format!(
             "{{\"ok\":true,\"dry_run\":true,\"source\":\"{}\",\"dest\":\"{}\"}}",
@@ -1392,15 +1400,7 @@ fn run_plan(source: &str, dest: &str, flags: &CliFlags) -> i32 {
 }
 
 fn run_transfer(source: &str, dest: &str, flags: &CliFlags) -> i32 {
-    let plan = engine::build_plan(source, dest);
-    if !plan.valid {
-        if flags.json {
-            cli_out(&format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&plan.error)));
-        } else {
-            cli_err(&plan.error);
-        }
-        return EXIT_FAILED;
-    }
+    let Some(plan) = plan_or_report(source, dest, flags) else { return EXIT_FAILED };
     install_ctrl_c();
     // Progress goes to stderr and is off only with --quiet: --json controls stdout, not stderr.
     let sink = CliSink::new(flags.quiet);

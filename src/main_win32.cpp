@@ -6,6 +6,7 @@
 #include <shlobj.h>
 
 #include <atomic>
+#include <mutex>
 #include <string>
 #include <thread>
 
@@ -16,6 +17,7 @@ namespace {
 constexpr UINT kMsgProgress = WM_APP + 1;
 constexpr UINT kMsgDone = WM_APP + 2;
 constexpr UINT kMsgJournals = WM_APP + 3;
+constexpr UINT kMsgPreview = WM_APP + 4;
 
 constexpr int kIdSourceEdit = 1001;
 constexpr int kIdSourceBrowse = 1002;
@@ -37,6 +39,7 @@ HWND g_progress = nullptr;
 HWND g_status = nullptr;
 HWND g_start = nullptr;
 HWND g_cancel = nullptr;
+HWND g_window = nullptr;
 HFONT g_font = nullptr;
 HFONT g_title_font = nullptr;
 HBRUSH g_background = nullptr;
@@ -44,6 +47,26 @@ HBRUSH g_background = nullptr;
 std::thread g_worker;
 std::atomic<bool> g_cancel_requested(false);
 bool g_running = false;
+
+/// The preview check opens folders and reads volume information, and a slow or unreachable network
+/// path can take seconds. It therefore runs on one worker thread: the window only hands over the
+/// current text and applies the answer that belongs to the latest request.
+struct PreviewAnswer {
+    unsigned long long generation = 0;
+    bool valid = false;
+    bool empty = false;
+    std::wstring dest_final;
+    std::wstring error;
+};
+
+std::mutex g_preview_mutex;
+std::wstring g_preview_source;
+std::wstring g_preview_dest;
+PreviewAnswer g_preview_answer;
+std::atomic<unsigned long long> g_preview_generation{0};
+std::atomic<bool> g_preview_stop{false};
+HANDLE g_preview_event = nullptr;
+std::thread g_preview_thread;
 
 class WindowSink : public ProgressSink {
 public:
@@ -91,15 +114,66 @@ void SetProgressPercent(int percent) {
     SendMessageW(g_progress, PBM_SETPOS, static_cast<WPARAM>(percent), 0);
 }
 
-void UpdateResultPreview() {
-    const Plan plan = BuildPlan(GetText(g_source_edit), GetText(g_dest_edit));
-    if (plan.valid) {
-        SetText(g_result, L"На новом месте появится: " + plan.dest_final +
-                              L"\nСтарый путь станет ссылкой на эту папку.");
-    } else if (GetText(g_source_edit).empty() || GetText(g_dest_edit).empty()) {
-        SetText(g_result, L"Выберите папку для переноса и папку назначения.");
-    } else {
-        SetText(g_result, L"Проверка: " + plan.error);
+/// Asks the worker to check the current paths. Only the answer to the last request is shown, so
+/// fast typing never mixes results of two different pairs of paths.
+void RequestPreview() {
+    if (g_preview_event == nullptr) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_preview_mutex);
+        g_preview_source = GetText(g_source_edit);
+        g_preview_dest = GetText(g_dest_edit);
+        g_preview_generation.fetch_add(1);
+    }
+    SetEvent(g_preview_event);
+}
+
+void ApplyPreview(const PreviewAnswer& answer) {
+    if (answer.generation == g_preview_generation.load()) {
+        if (answer.valid) {
+            SetText(g_result, L"На новом месте появится: " + answer.dest_final +
+                                  L"\nСтарый путь станет ссылкой на эту папку.");
+        } else if (answer.empty) {
+            SetText(g_result, L"Выберите папку для переноса и папку назначения.");
+        } else {
+            SetText(g_result, L"Проверка: " + answer.error);
+        }
+    }
+}
+
+void PreviewWorker() {
+    for (;;) {
+        WaitForSingleObject(g_preview_event, INFINITE);
+        if (g_preview_stop.load()) {
+            return;
+        }
+        std::wstring source;
+        std::wstring dest;
+        unsigned long long generation = 0;
+        {
+            std::lock_guard<std::mutex> lock(g_preview_mutex);
+            source = g_preview_source;
+            dest = g_preview_dest;
+            generation = g_preview_generation.load();
+        }
+        PreviewAnswer answer;
+        answer.generation = generation;
+        const Plan plan = BuildPlan(source, dest);
+        answer.valid = plan.valid;
+        answer.empty = source.empty() || dest.empty();
+        answer.dest_final = plan.dest_final;
+        answer.error = plan.error;
+        // The answer is stored where the window will look for it: the message only says "look".
+        // A message that arrives after the window is gone costs nothing, because nothing is owned
+        // by the message itself.
+        {
+            std::lock_guard<std::mutex> lock(g_preview_mutex);
+            g_preview_answer = answer;
+        }
+        if (!g_preview_stop.load() && g_window != nullptr) {
+            PostMessageW(g_window, kMsgPreview, 0, 0);
+        }
     }
 }
 
@@ -131,22 +205,14 @@ void EnableInputs(bool enabled) {
 }
 
 void RestartElevated(HWND window) {
-    std::wstring buffer(MAX_PATH, L'\0');
-    for (;;) {
-        const DWORD length = GetModuleFileNameW(nullptr, &buffer[0], static_cast<DWORD>(buffer.size()));
-        if (length == 0) {
-            MessageBoxW(window, L"Не удалось определить путь к программе.", L"Перезапуск", MB_OK | MB_ICONWARNING);
-            return;
-        }
-        if (length < buffer.size()) {
-            buffer.resize(length);
-            break;
-        }
-        buffer.resize(buffer.size() * 2);
+    const std::wstring exe = ExePath();
+    if (exe.empty()) {
+        MessageBoxW(window, L"Не удалось определить путь к программе.", L"Перезапуск", MB_OK | MB_ICONWARNING);
+        return;
     }
-    const std::wstring directory = ParentPath(buffer);
+    const std::wstring directory = ParentPath(exe);
     const HINSTANCE result =
-        ShellExecuteW(window, L"runas", buffer.c_str(), nullptr, directory.empty() ? nullptr : directory.c_str(),
+        ShellExecuteW(window, L"runas", exe.c_str(), nullptr, directory.empty() ? nullptr : directory.c_str(),
                       SW_SHOWNORMAL);
     if (reinterpret_cast<INT_PTR>(result) <= 32) {
         MessageBoxW(window, L"Перезапуск от имени администратора не удался. Запустите программу вручную от имени администратора.",
@@ -326,7 +392,12 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
             SendMessageW(g_progress, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
             EnableWindow(g_cancel, FALSE);
             LayoutChildren(window);
-            UpdateResultPreview();
+            g_window = window;
+            g_preview_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            if (g_preview_event != nullptr) {
+                g_preview_thread = std::thread(PreviewWorker);
+            }
+            RequestPreview();
             PostMessageW(window, kMsgJournals, 0, 0);
             return 0;
         }
@@ -356,7 +427,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
                 const std::wstring picked = BrowseForFolder(window);
                 if (!picked.empty()) {
                     SetText(g_source_edit, picked);
-                    UpdateResultPreview();
+                    RequestPreview();
                 }
                 return 0;
             }
@@ -364,13 +435,13 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
                 const std::wstring picked = BrowseForFolder(window);
                 if (!picked.empty()) {
                     SetText(g_dest_edit, picked);
-                    UpdateResultPreview();
+                    RequestPreview();
                 }
                 return 0;
             }
             if ((id == kIdSourceEdit || id == kIdDestEdit) && code == EN_CHANGE) {
                 if (!g_running) {
-                    UpdateResultPreview();
+                    RequestPreview();
                 }
                 return 0;
             }
@@ -453,6 +524,15 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
         case kMsgJournals:
             ShowJournals(window);
             return 0;
+        case kMsgPreview: {
+            PreviewAnswer answer;
+            {
+                std::lock_guard<std::mutex> lock(g_preview_mutex);
+                answer = g_preview_answer;
+            }
+            ApplyPreview(answer);
+            return 0;
+        }
         case WM_CLOSE:
             if (g_running) {
                 MessageBoxW(window,
@@ -464,6 +544,20 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
             DestroyWindow(window);
             return 0;
         case WM_DESTROY:
+            // The preview worker must be gone before the window handle and the controls are: it
+            // only reads a copy of the text and posts its answer back.
+            g_preview_stop.store(true);
+            if (g_preview_event != nullptr) {
+                SetEvent(g_preview_event);
+            }
+            if (g_preview_thread.joinable()) {
+                g_preview_thread.join();
+            }
+            if (g_preview_event != nullptr) {
+                CloseHandle(g_preview_event);
+                g_preview_event = nullptr;
+            }
+            g_window = nullptr;
             PostQuitMessage(0);
             return 0;
         default:
