@@ -1103,7 +1103,15 @@ bool VerifyEntry(const std::wstring& root, const Entry& entry, CopyContext& cont
         if (!TimesMatch(actual.modified, entry.modified, options.time_tolerance_ms) ||
             (options.checks_creation_time &&
              !TimesMatch(actual.created, entry.created, options.time_tolerance_ms))) {
-            LogLine(L"dir time mismatch " + plain + L" expected created=" + std::to_wstring(FileTimeToU64(entry.created)) + L" modified=" + std::to_wstring(FileTimeToU64(entry.modified)) + L" actual created=" + std::to_wstring(FileTimeToU64(actual.created)) + L" modified=" + std::to_wstring(FileTimeToU64(actual.modified)) + L" tolerance=" + std::to_wstring(options.time_tolerance_ms));
+            // The line is long because it carries five values; the order of labels and numbers is
+            // part of the diagnostic and stays as it was.
+            const std::wstring mismatch = L"dir time mismatch " + plain +
+                                          L" expected created=" + std::to_wstring(FileTimeToU64(entry.created)) +
+                                          L" modified=" + std::to_wstring(FileTimeToU64(entry.modified)) +
+                                          L" actual created=" + std::to_wstring(FileTimeToU64(actual.created)) +
+                                          L" modified=" + std::to_wstring(FileTimeToU64(actual.modified)) +
+                                          L" tolerance=" + std::to_wstring(options.time_tolerance_ms);
+            LogLine(mismatch);
             return Fail(error, L"Даты каталога не совпадают: " + plain);
         }
     }

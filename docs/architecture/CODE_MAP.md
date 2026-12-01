@@ -1,13 +1,13 @@
 # Карта кода: Linkerino
 
-Обновлено: 2026-12-01 (версии 1.1 и 2.3.7). Источник истины — код; карта помогает навигации.
+Обновлено: 2026-12-01 (версии 1.1 и 2.3.8). Источник истины — код; карта помогает навигации.
 
 ## Версия 2.x на Rust
 
 | Файл | Ответственность |
 |---|---|
-| `rust/Cargo.toml` | Пакет `linkerino` 2.3.7: `[lib]` + бинарник `Linkerino`, `build.rs`, release-профиль `opt-level="z"`, LTO, `panic=abort`, strip; в `windows-sys` включён `Win32_Globalization` для `CompareStringOrdinal` |
-| `rust/build.rs` | Ресурсы Windows через `winres`: иконка из `assets/linkerino.ico`, `ProductName`, `FileDescription`, версия из `Cargo.toml` (2.3.7) |
+| `rust/Cargo.toml` | Пакет `linkerino` 2.3.8: `[lib]` + бинарник `Linkerino`, `build.rs`, release-профиль `opt-level="z"`, LTO, `panic=abort`, strip; в `windows-sys` включён `Win32_Globalization` для `CompareStringOrdinal` |
+| `rust/build.rs` | Ресурсы Windows через `winres`: иконка из `assets/linkerino.ico`, `ProductName`, `FileDescription`, версия из `Cargo.toml` (2.3.8) |
 | `rust/assets/` | `linkerino.ico` (16–256), `linkerino-256.png` для окна, `linkerino-1024.png` — исходник |
 | `.cargo/config.toml` | `+crt-static` для x86_64-pc-windows-msvc: CRT вкомпилирован, Visual C++ Redistributable не нужен |
 | `rust/src/lib.rs` | Точка сборки библиотеки: `pub mod engine; pub mod win;` |

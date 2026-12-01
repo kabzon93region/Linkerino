@@ -317,9 +317,8 @@ FsCapabilities ProbeFilesystem(const std::wstring& parent, std::wstring& error) 
     if (is_ntfs) {
         caps.attribute_mask |= FILE_ATTRIBUTE_NOT_CONTENT_INDEXED | FILE_ATTRIBUTE_TEMPORARY;
         caps.time_tolerance_ms = caps.remote ? 2000 : 0;
-    } else if (_wcsicmp(caps.file_system.c_str(), L"exFAT") == 0) {
-        caps.time_tolerance_ms = 2000;
     } else {
+        // exFAT and the other file systems this build meets keep the same 2000 ms tolerance.
         caps.time_tolerance_ms = 2000;
     }
     if (local_ntfs) {
