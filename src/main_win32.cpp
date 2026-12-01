@@ -256,22 +256,7 @@ void StartTransfer(HWND window) {
 }
 
 std::wstring JournalStateText(const std::wstring& path) {
-    const std::wstring text = ReadJournalText(path);
-    const std::size_t marker = text.find(L"state=");
-    if (marker == std::wstring::npos) {
-        return std::wstring();
-    }
-    const std::size_t start = marker + std::wstring(L"state=").size();
-    // Both builds share the journal folder, and they do not have to agree on the line ending.
-    std::size_t end = text.find(L'\n', start);
-    if (end == std::wstring::npos) {
-        end = text.size();
-    }
-    std::wstring state = text.substr(start, end - start);
-    while (!state.empty() && (state.back() == L'\r' || state.back() == L' ')) {
-        state.pop_back();
-    }
-    return state;
+    return JournalStateValue(ReadJournalText(path));
 }
 
 void ShowJournals(HWND window) {

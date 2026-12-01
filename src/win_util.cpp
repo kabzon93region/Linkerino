@@ -273,6 +273,29 @@ bool CheckVolumeSupported(const std::wstring& plain, std::wstring& error) {
     return true;
 }
 
+/// Writes a small payload into the named stream of one object, reads it back and compares the bytes.
+/// This is the only way to tell whether the file system on the other side keeps named streams.
+bool ProbeNamedStream(const std::wstring& base, const char* payload, std::size_t size) {
+    const std::wstring stream_path = base + L":probe:$DATA";
+    Handle writer(CreateFileW(ApiPath(stream_path).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                              FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (!writer.valid()) {
+        return false;
+    }
+    DWORD written = 0;
+    const BOOL wrote = WriteFile(writer.get(), payload, static_cast<DWORD>(size), &written, nullptr);
+    writer.Close();
+    Handle reader(CreateFileW(ApiPath(stream_path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (!reader.valid()) {
+        return false;
+    }
+    std::vector<char> buffer(size + 8, 0);
+    DWORD read = 0;
+    return wrote != FALSE && ReadFile(reader.get(), buffer.data(), static_cast<DWORD>(size), &read, nullptr) != FALSE &&
+           read == size && memcmp(buffer.data(), payload, size) == 0;
+}
+
 FsCapabilities ProbeFilesystem(const std::wstring& parent, std::wstring& error) {
     FsCapabilities caps;
     error.clear();
@@ -319,27 +342,9 @@ FsCapabilities ProbeFilesystem(const std::wstring& parent, std::wstring& error) 
     probe.Close();
 
     {
-        const std::wstring stream_path = file + L":probe:$DATA";
-        Handle writer(CreateFileW(ApiPath(stream_path).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                                  FILE_ATTRIBUTE_NORMAL, nullptr));
-        if (writer.valid()) {
-            const char payload[] = "probe";
-            DWORD written = 0;
-            const BOOL wrote = WriteFile(writer.get(), payload, 5, &written, nullptr);
-            writer.Close();
-            Handle reader(CreateFileW(ApiPath(stream_path).c_str(), GENERIC_READ,
-                                      FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
-                                      nullptr));
-            if (reader.valid()) {
-                char buffer[8] = {0};
-                DWORD read = 0;
-                caps.supports_streams = wrote != FALSE &&
-                                        ReadFile(reader.get(), buffer, 5, &read, nullptr) != FALSE && read == 5 &&
-                                        memcmp(buffer, payload, 5) == 0;
-            }
-        }
+        const char payload[] = "probe";
+        caps.supports_streams = ProbeNamedStream(file, payload, 5);
     }
-
 
     const bool acl_capable = caps.remote || is_refs;
     if (acl_capable) {
@@ -412,25 +417,8 @@ FsCapabilities ProbeFilesystem(const std::wstring& parent, std::wstring& error) 
     {
         const std::wstring probe_dir = JoinPath(parent, L".linkerino-dirprobe-" + NewGuidString());
         if (CreateDirectoryW(ApiPath(probe_dir).c_str(), nullptr)) {
-            const std::wstring dir_stream_path = probe_dir + L":probe:$DATA";
             const char dir_payload[] = "dirprobe";
-            Handle dir_writer(CreateFileW(ApiPath(dir_stream_path).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                                      FILE_ATTRIBUTE_NORMAL, nullptr));
-            if (dir_writer.valid()) {
-                DWORD written = 0;
-                const BOOL wrote = WriteFile(dir_writer.get(), dir_payload, 8, &written, nullptr);
-                dir_writer.Close();
-                Handle dir_reader(CreateFileW(ApiPath(dir_stream_path).c_str(), GENERIC_READ,
-                                          FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
-                                          FILE_ATTRIBUTE_NORMAL, nullptr));
-                if (dir_reader.valid()) {
-                    char buffer[16] = {0};
-                    DWORD read = 0;
-                    caps.supports_dir_streams = wrote != FALSE &&
-                                                ReadFile(dir_reader.get(), buffer, 8, &read, nullptr) != FALSE &&
-                                                read == 8 && memcmp(buffer, dir_payload, 8) == 0;
-                }
-            }
+            caps.supports_dir_streams = ProbeNamedStream(probe_dir, dir_payload, 8);
             RemoveDirectoryW(ApiPath(probe_dir).c_str());
         }
     }

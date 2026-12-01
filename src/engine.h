@@ -65,5 +65,8 @@ Plan BuildPlan(const std::wstring& source_input, const std::wstring& dest_parent
 Outcome Execute(const Plan& plan, ProgressSink* sink, const Faults& faults);
 std::vector<std::wstring> FindUnfinishedJournals();
 std::wstring ReadJournalText(const std::wstring& path);
+/// The value of the `state=` line of a journal, without the line ending. Empty when the record has
+/// no such line. Both the engine and the window read the state through this one function.
+std::wstring JournalStateValue(const std::wstring& journal_text);
 
 }  // namespace linkerino

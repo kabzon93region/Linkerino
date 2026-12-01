@@ -674,15 +674,23 @@ fn scan_dir(root: &str, rel: &str, depth: u32, entries: &mut Vec<Entry>, ctx: &m
     Ok(())
 }
 
+/// The identity of a hard-linked object, for the entries that can take part in a group. A folder, a
+/// link and a file with a single name cannot: the first two are not files, and the last one has no
+/// second name to preserve.
+fn hardlink_key(entry: &Entry) -> Option<(u64, u64)> {
+    if entry.is_dir || entry.reparse.is_some() || entry.links <= 1 {
+        return None;
+    }
+    Some((entry.serial, entry.index))
+}
+
 /// How many names of each hard-linked object this run is going to copy. A file whose link count is
 /// larger than this number has other names outside the folder.
 fn count_names_inside(entries: &[Entry]) -> std::collections::HashMap<(u64, u64), usize> {
     let mut counts: std::collections::HashMap<(u64, u64), usize> = std::collections::HashMap::new();
     for entry in entries {
-        if entry.is_dir || entry.reparse.is_some() || entry.links <= 1 {
-            continue;
-        }
-        *counts.entry((entry.serial, entry.index)).or_insert(0) += 1;
+        let Some(key) = hardlink_key(entry) else { continue };
+        *counts.entry(key).or_insert(0) += 1;
     }
     counts
 }
@@ -691,10 +699,7 @@ fn build_hardlink_groups(entries: &mut [Entry]) {
     use std::collections::HashMap;
     let mut first: HashMap<(u64, u64), usize> = HashMap::new();
     for index in 0..entries.len() {
-        if entries[index].is_dir || entries[index].reparse.is_some() || entries[index].links <= 1 {
-            continue;
-        }
-        let key = (entries[index].serial, entries[index].index);
+        let Some(key) = hardlink_key(&entries[index]) else { continue };
         match first.get(&key) {
             None => {
                 first.insert(key, index);
@@ -1848,6 +1853,22 @@ fn fail_transfer(outcome: &mut Outcome, journal: &Journal, message: String, deta
     let _ = journal.save(state, &format!("error={}", detail));
 }
 
+/// Stops the transfer before anything was published and reports it as a failure: the temporary copy
+/// is removed (only the objects this run created), then the outcome and the journal record the
+/// reason.
+fn fail_before_publish(
+    outcome: &mut Outcome,
+    journal: &Journal,
+    plan: &Plan,
+    staging_id: win::ObjectId,
+    created: &std::collections::HashSet<win::ObjectId>,
+    message: &str,
+    error: String,
+) {
+    cleanup_staging(outcome, plan, staging_id, created);
+    fail_transfer(outcome, journal, message.to_string(), error, "failed");
+}
+
 /// Ends the transfer before anything was published: the temporary copy is removed (only the objects
 /// this run created), cancellation is reported with its reason, and every other error stops the
 /// transfer with a message. All such paths record the reason in `detail`, so the window and the
@@ -1864,15 +1885,15 @@ fn stop_before_publish(
     message: &str,
     error: String,
 ) {
-    cleanup_staging(outcome, plan, staging_id, created);
-    if cancelled {
-        outcome.cancelled = true;
-        outcome.message = cancelled_message.to_string();
-        outcome.detail = error.clone();
-        let _ = journal.save("cancelled", &format!("error={}", error));
+    if !cancelled {
+        fail_before_publish(outcome, journal, plan, staging_id, created, message, error);
         return;
     }
-    fail_transfer(outcome, journal, message.to_string(), error, "failed");
+    cleanup_staging(outcome, plan, staging_id, created);
+    outcome.cancelled = true;
+    outcome.message = cancelled_message.to_string();
+    outcome.detail = error.clone();
+    let _ = journal.save("cancelled", &format!("error={}", error));
 }
 
 pub fn execute(plan: &Plan, sink: Option<&dyn Sink>, faults: &Faults) -> Outcome {
@@ -1965,16 +1986,16 @@ pub fn execute(plan: &Plan, sink: Option<&dyn Sink>, faults: &Faults) -> Outcome
     let caps = match probe_caps(&plan.dest_parent) {
         Ok(value) => value,
         Err(error) => {
-            cleanup_staging(&mut outcome, plan, staging_id, &created);
-            fail(&mut outcome, &journal, "Новое место недоступно для записи. Оригинал не изменён.".into(), error, "failed");
+            fail_before_publish(&mut outcome, &journal, plan, staging_id, &created,
+                                "Новое место недоступно для записи. Оригинал не изменён.", error);
             return outcome;
         }
     };
     let has_links = entries.iter().any(|e| e.reparse.is_some());
     if has_links && !caps.reparse {
-        cleanup_staging(&mut outcome, plan, staging_id, &created);
-        fail(&mut outcome, &journal, "В папке есть ссылки, а на новом месте их создать нельзя. Оригинал не изменён.".into(),
-             format!("Файловая система назначения ({}) не поддерживает ссылки. Выберите диск NTFS.", caps.fs), "failed");
+        fail_before_publish(&mut outcome, &journal, plan, staging_id, &created,
+                           "В папке есть ссылки, а на новом месте их создать нельзя. Оригинал не изменён.",
+                           format!("Файловая система назначения ({}) не поддерживает ссылки. Выберите диск NTFS.", caps.fs));
         return outcome;
     }
     // On a network share the volume serial and file index come from the server and need not be
@@ -1989,10 +2010,8 @@ pub fn execute(plan: &Plan, sink: Option<&dyn Sink>, faults: &Faults) -> Outcome
     let outside_links = entries
         .iter()
         .filter(|entry| {
-            if entry.is_dir || entry.reparse.is_some() || entry.links <= 1 {
-                return false;
-            }
-            let inside = inside_names.get(&(entry.serial, entry.index)).copied().unwrap_or(0);
+            let Some(key) = hardlink_key(entry) else { return false };
+            let inside = inside_names.get(&key).copied().unwrap_or(0);
             inside < entry.links as usize
         })
         .count();
@@ -2008,20 +2027,16 @@ pub fn execute(plan: &Plan, sink: Option<&dyn Sink>, faults: &Faults) -> Outcome
         .filter(|entry| !entry.is_dir && entry.reparse.is_none() && !entry.streams.is_empty())
         .count();
     if !caps.streams && files_with_streams > 0 {
-        cleanup_staging(&mut outcome, plan, staging_id, &created);
-        fail(&mut outcome, &journal,
-             "В папке есть именованные потоки, а новое место их не поддерживает. Оригинал не изменён.".into(),
-             format!("Файлов с потоками: {}. Файловая система назначения: {}.", files_with_streams, caps.fs),
-             "failed");
+        fail_before_publish(&mut outcome, &journal, plan, staging_id, &created,
+                            "В папке есть именованные потоки, а новое место их не поддерживает. Оригинал не изменён.",
+                            format!("Файлов с потоками: {}. Файловая система назначения: {}.", files_with_streams, caps.fs));
         return outcome;
     }
     let dirs_with_streams = entries.iter().filter(|entry| entry.is_dir && !entry.streams.is_empty()).count();
     if !caps.dir_streams && dirs_with_streams > 0 {
-        cleanup_staging(&mut outcome, plan, staging_id, &created);
-        fail(&mut outcome, &journal,
-             "В папке есть потоки каталогов, а новое место их не поддерживает. Оригинал не изменён.".into(),
-             format!("Каталогов с потоками: {}. Файловая система назначения: {}.", dirs_with_streams, caps.fs),
-             "failed");
+        fail_before_publish(&mut outcome, &journal, plan, staging_id, &created,
+                            "В папке есть потоки каталогов, а новое место их не поддерживает. Оригинал не изменён.",
+                            format!("Каталогов с потоками: {}. Файловая система назначения: {}.", dirs_with_streams, caps.fs));
         return outcome;
     }
     let mut notes = String::new();
@@ -2068,9 +2083,9 @@ pub fn execute(plan: &Plan, sink: Option<&dyn Sink>, faults: &Faults) -> Outcome
     let free = if faults.low_space { Some(0) } else { win::free_space(&plan.dest_parent) };
     if let Some(free) = free {
         if total_bytes > free {
-            cleanup_staging(&mut outcome, plan, staging_id, &created);
-            fail(&mut outcome, &journal, "На новом диске недостаточно свободного места. Оригинал не изменён.".into(),
-                 format!("Нужно {} байт, свободно {}", total_bytes, free), "failed");
+            fail_before_publish(&mut outcome, &journal, plan, staging_id, &created,
+                                "На новом диске недостаточно свободного места. Оригинал не изменён.",
+                                format!("Нужно {} байт, свободно {}", total_bytes, free));
             return outcome;
         }
     }
@@ -2114,8 +2129,8 @@ pub fn execute(plan: &Plan, sink: Option<&dyn Sink>, faults: &Faults) -> Outcome
         return outcome;
     }
     if faults.verify_mismatch {
-        cleanup_staging(&mut outcome, plan, staging_id, &created);
-        fail(&mut outcome, &journal, "Сверка копии не прошла. Оригинал не изменён.".into(), "Тестовый сбой сверки".into(), "failed");
+        fail_before_publish(&mut outcome, &journal, plan, staging_id, &created,
+                           "Сверка копии не прошла. Оригинал не изменён.", "Тестовый сбой сверки".into());
         return outcome;
     }
     if let Err(error) = verify_source_unchanged(plan, &entries, &mut ctx) {
@@ -2138,10 +2153,9 @@ pub fn execute(plan: &Plan, sink: Option<&dyn Sink>, faults: &Faults) -> Outcome
     // The last point where nothing is renamed yet: the record of a verified copy must exist before
     // the folder name starts changing, otherwise a crash would leave an unexplained staging folder.
     if let Err(error) = journal.save("verified", &format!("files={}", total_files)) {
-        cleanup_staging(&mut outcome, plan, staging_id, &created);
-        fail(&mut outcome, &journal,
-             "Журнал восстановления не записан, поэтому перенос остановлен до публикации. Оригинал не изменён.".into(),
-             error, "failed");
+        fail_before_publish(&mut outcome, &journal, plan, staging_id, &created,
+                           "Журнал восстановления не записан, поэтому перенос остановлен до публикации. Оригинал не изменён.",
+                           error);
         return outcome;
     }
 

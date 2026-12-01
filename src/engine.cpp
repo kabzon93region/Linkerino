@@ -2188,15 +2188,7 @@ bool JournalNeedsAttention(const std::wstring& text) {
     if (marker == std::wstring::npos || (marker != 0 && text[marker - 1] != L'\n')) {
         return true;
     }
-    std::size_t start = marker + std::wstring(L"state=").size();
-    std::size_t end = text.find(L'\n', start);
-    if (end == std::wstring::npos) {
-        end = text.size();
-    }
-    std::wstring state = text.substr(start, end - start);
-    while (!state.empty() && (state.back() == L'\r' || state.back() == L' ')) {
-        state.pop_back();
-    }
+    const std::wstring state = JournalStateValue(text);
     if (state.empty()) {
         return true;
     }
@@ -2209,6 +2201,24 @@ bool JournalNeedsAttention(const std::wstring& text) {
 }
 
 }  // namespace
+
+std::wstring JournalStateValue(const std::wstring& journal_text) {
+    const std::size_t marker = journal_text.find(L"state=");
+    if (marker == std::wstring::npos) {
+        return std::wstring();
+    }
+    const std::size_t start = marker + std::wstring(L"state=").size();
+    // Both builds share the journal folder, and they do not have to agree on the line ending.
+    std::size_t end = journal_text.find(L'\n', start);
+    if (end == std::wstring::npos) {
+        end = journal_text.size();
+    }
+    std::wstring state = journal_text.substr(start, end - start);
+    while (!state.empty() && (state.back() == L'\r' || state.back() == L' ')) {
+        state.pop_back();
+    }
+    return state;
+}
 
 std::vector<std::wstring> FindUnfinishedJournals() {
     std::vector<std::wstring> result;
