@@ -602,6 +602,9 @@ fn scan_dir(root: &str, rel: &str, depth: u32, entries: &mut Vec<Entry>, ctx: &m
         if attrs & win::FILE_ATTRIBUTE_OFFLINE != 0 {
             return Err(format!("Файл недоступен офлайн: {}", child_plain));
         }
+        if cloud_placeholder(attrs) {
+            return Err(format!("Облачная заглушка, содержимое которой ещё не скачано: {}", child_plain));
+        }
         if attrs & win::FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             let is_dir = attrs & win::FILE_ATTRIBUTE_DIRECTORY != 0;
             let reparse = win::read_reparse(&child_plain)
@@ -807,6 +810,16 @@ fn times_match(actual: u64, expected: u64, tolerance_ms: u64) -> bool {
     actual.abs_diff(expected) <= tolerance_ms * 10_000
 }
 
+/// True for a file that is kept in the cloud: reading it would first download its content, which
+/// can take hours and gigabytes. The attribute is the only general sign — the reparse tag differs
+/// between the clients and some of them set no reparse point at all, so the check runs before the
+/// reparse branch and does not depend on it.
+fn cloud_placeholder(attrs: u32) -> bool {
+    const RECALL_ON_OPEN: u32 = 0x0004_0000;
+    const RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+    attrs & (RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS) != 0
+}
+
 fn copy_file(
     source: &str,
     target: &str,
@@ -850,11 +863,21 @@ fn copy_file(
         output.sync_all().map_err(|e| format!("Не удалось сбросить данные {}: {}", target, e))?;
     }
     entry.hash = Some(format!("{:x}", hasher.finalize()));
-    // Rights and dates are applied through the same exclusive handle, before it is closed.
+    // Rights and dates are applied through the same exclusive handle, before it is closed. Only a
+    // file that really carries named streams has to wait for its read-only attribute: the system
+    // refuses to create a stream on such a file, so a downloaded or extracted file that carries both
+    // would never be copied. Every other file keeps the previous order, where the attribute is set
+    // on the handle that already has the rights to do it — after the source DACL is in force, the
+    // same write could be denied.
+    let deferred_attrs = caps.streams && !entry.streams.is_empty();
+    let mut attrs = entry.attrs & caps.attr_mask;
+    if deferred_attrs {
+        attrs &= !win::FILE_ATTRIBUTE_READONLY;
+    }
     if caps.acl && !guard.set_dacl_from(source) {
         return Err(format!("Не удалось сохранить права доступа для {}", target));
     }
-    if !guard.set_basic(entry.created, entry.modified, entry.modified, Some(entry.attrs & caps.attr_mask)) {
+    if !guard.set_basic(entry.created, entry.modified, entry.modified, Some(attrs)) {
         return Err(format!("Не удалось сохранить даты и атрибуты {}", target));
     }
     drop(guard);
@@ -865,9 +888,15 @@ fn copy_file(
             stream.hash = copy_stream(&source_stream, &target_stream, ctx)
                 .map_err(|e| format!("Ошибка копирования потока {}: {}", source_stream, e))?;
         }
-        // Writing a stream changes the modification time, so the recorded one is restored again.
+    }
+    if deferred_attrs {
+        // Writing a stream changes the modification time, and the read-only attribute can only be
+        // set after the last write, so both are restored here.
         if !win::set_times(target, entry.created, entry.modified, entry.modified) {
             return Err(format!("Не удалось сохранить даты {}", target));
+        }
+        if !win::set_attributes(target, entry.attrs & caps.attr_mask) {
+            return Err(format!("Не удалось сохранить атрибуты {}", target));
         }
     }
     Ok(())
@@ -2521,4 +2550,25 @@ pub fn unfinished_journals() -> Vec<JournalSummary> {
     }
     result.sort_by(|left, right| left.path.cmp(&right.path));
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cloud_placeholder;
+    use crate::win;
+
+    /// The two recall attributes are the only sign a cloud client leaves on a placeholder; an
+    /// ordinary file carries neither and must still be copied as usual.
+    #[test]
+    fn cloud_placeholders_are_recognised_by_attribute_mask() {
+        const RECALL_ON_OPEN: u32 = 0x0004_0000;
+        const RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+        assert!(cloud_placeholder(RECALL_ON_OPEN));
+        assert!(cloud_placeholder(RECALL_ON_DATA_ACCESS));
+        assert!(cloud_placeholder(RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS));
+        assert!(!cloud_placeholder(0));
+        assert!(!cloud_placeholder(win::FILE_ATTRIBUTE_ARCHIVE | win::FILE_ATTRIBUTE_HIDDEN));
+        assert!(!cloud_placeholder(win::FILE_ATTRIBUTE_DIRECTORY));
+        assert!(!cloud_placeholder(win::FILE_ATTRIBUTE_OFFLINE));
+    }
 }

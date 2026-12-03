@@ -967,7 +967,6 @@ const EXIT_USAGE: i32 = 2;
 const EXIT_CANCELLED: i32 = 3;
 
 static CANCEL: AtomicBool = AtomicBool::new(false);
-static INTERRUPTS: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum CliCommand {
@@ -1165,7 +1164,6 @@ unsafe extern "system" fn console_ctrl_handler(event: u32) -> i32 {
     if event == CTRL_C_EVENT || event == CTRL_BREAK_EVENT {
         // Keep handling every Ctrl+C: returning 0 would restore the default handler and kill the
         // process in the middle of publishing or linking, where the journal is the only safety net.
-        INTERRUPTS.fetch_add(1, Ordering::SeqCst);
         CANCEL.store(true, Ordering::SeqCst);
         return 1;
     }

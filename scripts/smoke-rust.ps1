@@ -84,6 +84,10 @@ $exePath = (Resolve-Path -LiteralPath $Exe).Path
 
 $root = Join-Path $env:TEMP ('linkerino-rust-smoke-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $root -Force | Out-Null
+# Keep the recovery records inside the temporary folder: a record left by an interrupted transfer
+# must not change the result, and the run must not touch the profile of whoever starts it.
+$env:LINKERINO_JOURNAL_DIR = Join-Path $root 'journal'
+New-Item -ItemType Directory -Path $env:LINKERINO_JOURNAL_DIR -Force | Out-Null
 
 function Invoke-Cli {
     param([string[]]$Arguments)

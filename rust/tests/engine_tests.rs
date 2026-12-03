@@ -154,6 +154,47 @@ fn basic_move_keeps_data_and_creates_link() {
     cleanup(&root);
 }
 
+/// A downloaded or extracted file often carries both the read-only attribute and the
+/// `Zone.Identifier` stream. The system refuses to create a named stream on a read-only file, so
+/// the copy has to clear the attribute before the last write and set it again afterwards.
+#[test]
+fn read_only_file_with_a_stream_is_copied() {
+    let root = temp_root();
+    require_symlinks(&root);
+    let source = root.join("src").join("Downloaded");
+    let dest_parent = root.join("dest");
+    let file = source.join("tool.bin");
+    write(&file, b"payload");
+    let source_stream = format!("{}:Zone.Identifier:$DATA", file.to_string_lossy());
+    write(Path::new(&source_stream), b"[ZoneTransfer]\r\nZoneId=3\r\n");
+    let file_text = file.to_string_lossy().to_string();
+    let attrs = win::attributes(&file_text).expect("attributes of the source file");
+    assert!(
+        win::set_attributes(&file_text, attrs | win::FILE_ATTRIBUTE_READONLY),
+        "the read-only attribute could not be set"
+    );
+    fs::create_dir_all(&dest_parent).unwrap();
+
+    let plan = engine::build_plan(&source.to_string_lossy(), &dest_parent.to_string_lossy());
+    assert!(plan.valid, "plan invalid: {}", plan.error);
+    let outcome = engine::execute(&plan, None, &Faults::default());
+    assert!(outcome.ok, "execute failed: {} / {}", outcome.message, outcome.detail);
+    let copied = Path::new(&plan.dest_final).join("tool.bin");
+    let copied_text = copied.to_string_lossy().to_string();
+    assert_eq!(read(&copied), b"payload");
+    let copied_attrs = win::attributes(&copied_text).expect("attributes of the copy");
+    assert!(
+        copied_attrs & win::FILE_ATTRIBUTE_READONLY != 0,
+        "the read-only attribute must survive the copy"
+    );
+    let copied_stream = format!("{}:Zone.Identifier:$DATA", copied_text);
+    assert!(read(Path::new(&copied_stream)).starts_with(b"[ZoneTransfer]"));
+    assert!(!win::path_exists(&plan.staging));
+    // The copy is read-only; clear the flag so the temporary tree can be removed.
+    let _ = win::set_attributes(&copied_text, copied_attrs & !win::FILE_ATTRIBUTE_READONLY);
+    cleanup(&root);
+}
+
 #[test]
 fn destination_collision_is_rejected() {
     let root = temp_root();
