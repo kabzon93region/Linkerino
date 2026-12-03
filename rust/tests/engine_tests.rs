@@ -195,6 +195,63 @@ fn read_only_file_with_a_stream_is_copied() {
     cleanup(&root);
 }
 
+/// Collects every report the engine sends, so a test can check what a person would see.
+struct RecordingSink {
+    seen: std::sync::Mutex<Vec<(engine::Phase, u64, u64)>>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Sink for RecordingSink {
+    fn progress(&self, progress: &engine::Progress) {
+        if let Ok(mut list) = self.seen.lock() {
+            list.push((progress.phase, progress.bytes_done, progress.bytes_total));
+        }
+    }
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+}
+
+/// The bar describes the pass it belongs to. The source re-check must not count its own bytes, and
+/// the verification reads more than the copy contains when one object has several names, so its
+/// volume has to be counted separately: otherwise the console prints "183 %" after the copy has
+/// already been verified, or several hundred percent on a folder of hard links.
+#[test]
+fn progress_never_exceeds_the_copy() {
+    let root = temp_root();
+    require_symlinks(&root);
+    let source = root.join("src").join("Progress");
+    let dest_parent = root.join("dest");
+    let file = source.join("data.bin");
+    write(&file, &vec![7u8; 4096]);
+    let stream = format!("{}:Zone.Identifier:$DATA", file.to_string_lossy());
+    write(Path::new(&stream), b"[ZoneTransfer]\r\n");
+    let second = source.join("data-link.bin");
+    assert!(
+        win::hard_link(&file.to_string_lossy(), &second.to_string_lossy()),
+        "the second name of the same object could not be created"
+    );
+    fs::create_dir_all(&dest_parent).unwrap();
+    let plan = engine::build_plan(&source.to_string_lossy(), &dest_parent.to_string_lossy());
+    assert!(plan.valid, "plan invalid: {}", plan.error);
+    let sink = RecordingSink {
+        seen: std::sync::Mutex::new(Vec::new()),
+        cancel: Arc::new(AtomicBool::new(false)),
+    };
+    let outcome = engine::execute(&plan, Some(&sink), &Faults::default());
+    assert!(outcome.ok, "execute failed: {} / {}", outcome.message, outcome.detail);
+    let seen = sink.seen.lock().unwrap();
+    assert!(!seen.is_empty(), "no progress was reported");
+    for (phase, done, total) in seen.iter() {
+        assert!(*total == 0 || *done <= *total, "phase {:?} reported {} of {} bytes", phase, done, total);
+    }
+    assert!(
+        seen.iter().any(|(phase, _, _)| *phase == engine::Phase::Publish),
+        "the publish phase was never reported"
+    );
+    cleanup(&root);
+}
+
 #[test]
 fn destination_collision_is_rejected() {
     let root = temp_root();

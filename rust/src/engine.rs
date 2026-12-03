@@ -412,6 +412,9 @@ struct Ctx<'a> {
     item: String,
     last_report: Instant,
     cancelled: bool,
+    /// A pass that reads data for its own check rather than for the copy: it must not move the bar,
+    /// so the percentage still describes the copy that the person is waiting for.
+    quiet: bool,
 }
 
 impl<'a> Ctx<'a> {
@@ -426,10 +429,19 @@ impl<'a> Ctx<'a> {
             item: String::new(),
             last_report: Instant::now() - std::time::Duration::from_secs(1),
             cancelled: false,
+            quiet: false,
         }
     }
 
+    /// Same sink, so cancellation is still noticed, but no reports and no byte counting.
+    fn quiet(&self) -> Ctx<'a> {
+        Ctx { quiet: true, ..Ctx::new(self.sink) }
+    }
+
     fn report(&mut self, force: bool) {
+        if self.quiet {
+            return;
+        }
         if let Some(sink) = self.sink {
             if force || self.last_report.elapsed() >= std::time::Duration::from_millis(100) {
                 self.last_report = Instant::now();
@@ -442,6 +454,12 @@ impl<'a> Ctx<'a> {
                     item: self.item.clone(),
                 });
             }
+        }
+    }
+
+    fn add_bytes(&mut self, count: u64) {
+        if !self.quiet {
+            self.bytes_done += count;
         }
     }
 
@@ -464,7 +482,7 @@ fn hash_stream(mut reader: impl Read, ctx: &mut Ctx) -> std::io::Result<(String,
         }
         hasher.update(&buffer[..read]);
         total += read as u64;
-        ctx.bytes_done += read as u64;
+        ctx.add_bytes(read as u64);
         ctx.report(false);
         if ctx.cancel_requested() {
             return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled"));
@@ -494,7 +512,7 @@ fn copy_stream(source: &str, target: &str, ctx: &mut Ctx) -> std::io::Result<Str
         }
         output.write_all(&buffer[..read])?;
         hasher.update(&buffer[..read]);
-        ctx.bytes_done += read as u64;
+        ctx.add_bytes(read as u64);
         ctx.report(false);
         if ctx.cancel_requested() {
             return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled"));
@@ -854,7 +872,7 @@ fn copy_file(
             }
             output.write_all(&buffer[..read]).map_err(|e| format!("Ошибка записи {}: {}", target, e))?;
             hasher.update(&buffer[..read]);
-            ctx.bytes_done += read as u64;
+            ctx.add_bytes(read as u64);
             ctx.report(false);
             if ctx.cancel_requested() {
                 return Err("Отменено пользователем".into());
@@ -1305,6 +1323,10 @@ fn verify_tree(root: &str, entries: &[Entry], ctx: &mut Ctx, caps: &Caps) -> Res
 }
 
 fn verify_source_unchanged(plan: &Plan, entries: &[Entry], ctx: &mut Ctx) -> Result<(), String> {
+    // This pass reads the source again for its own check: those bytes are not part of the copy, so
+    // they must not push the bar past 100 %. The sink stays attached, so a cancellation is still
+    // noticed in the middle of a large file.
+    let mut quiet = ctx.quiet();
     for entry in entries {
         if ctx.cancel_requested() {
             return Err("Отменено пользователем".into());
@@ -1333,8 +1355,17 @@ fn verify_source_unchanged(plan: &Plan, entries: &[Entry], ctx: &mut Ctx) -> Res
             return Err(format!("Исходный объект изменился во время переноса: {}", plain));
         }
         if !entry.is_dir {
-            // The same counter as the rest of the pass, so cancellation is noticed while hashing.
-            let hash = hash_file(&plain, ctx).map_err(|e| format!("Ошибка сверки {}: {}", plain, e))?;
+            // The quiet counter notices a cancellation itself; the caller reads `ctx`, so the flag
+            // has to be carried over before the reason is reported.
+            let hash = match hash_file(&plain, &mut quiet) {
+                Ok(value) => value,
+                Err(error) => {
+                    if quiet.cancel_requested() {
+                        ctx.cancel_requested();
+                    }
+                    return Err(format!("Ошибка сверки {}: {}", plain, error));
+                }
+            };
             if Some(&hash) != entry.hash.as_ref() {
                 return Err(format!("Содержимое исходного файла изменилось: {}", plain));
             }
@@ -2145,9 +2176,28 @@ pub fn execute(plan: &Plan, sink: Option<&dyn Sink>, faults: &Faults) -> Outcome
         }
     }
 
-    // Verify. Counters are per phase: a mix of copy and verify numbers made the bar jump.
+    // Verify. Counters are per phase: a mix of copy and verify numbers made the bar jump. The
+    // verification reads every name, including the extra names of a hard-linked object, so its
+    // volume is counted separately instead of reusing the copy volume.
+    let mut verify_bytes = 0u64;
+    for entry in &entries {
+        if entry.reparse.is_some() {
+            continue;
+        }
+        if entry.is_dir {
+            if caps.dir_streams {
+                verify_bytes += entry.streams.iter().map(|stream| stream.size).sum::<u64>();
+            }
+        } else {
+            verify_bytes += entry.size;
+            if caps.streams {
+                verify_bytes += entry.streams.iter().map(|stream| stream.size).sum::<u64>();
+            }
+        }
+    }
     ctx.phase = Phase::Verify;
     ctx.bytes_done = 0;
+    ctx.bytes_total = verify_bytes;
     ctx.files_done = 0;
     ctx.report(true);
     if let Err(error) = verify_tree(&plan.staging, &entries, &mut ctx, &caps) {
