@@ -158,13 +158,29 @@ impl engine::Sink for ChannelSink {
     }
 }
 
+/// Answer of a background path check: the result for one generation of the typed text, together
+/// with the dialog start folders that were looked up on the same thread.
+struct PreviewAnswer {
+    generation: u64,
+    dest: String,
+    error: String,
+    source_start: Option<PathBuf>,
+    dest_start: Option<PathBuf>,
+}
+
 struct App {
     source: String,
     dest: String,
     preview: String,
     preview_error: String,
     preview_gen: u64,
-    preview_rx: Option<std::sync::mpsc::Receiver<(u64, String, String)>>,
+    preview_rx: Option<std::sync::mpsc::Receiver<PreviewAnswer>>,
+    /// When the pending check may start, and whether one is still wanted. Typing only schedules a
+    /// check: at most one request is in flight, so a slow path cannot leave a queue of threads.
+    preview_due: Option<std::time::Instant>,
+    preview_wanted: bool,
+    source_start: Option<PathBuf>,
+    dest_start: Option<PathBuf>,
     journals_rx: Option<std::sync::mpsc::Receiver<Vec<engine::JournalSummary>>>,
     confirm_rx: Option<std::sync::mpsc::Receiver<engine::Plan>>,
     journals_dismissed: bool,
@@ -285,6 +301,10 @@ impl App {
             preview_error: String::new(),
             preview_gen: 0,
             preview_rx: None,
+            preview_due: None,
+            preview_wanted: false,
+            source_start: None,
+            dest_start: None,
             journals_rx,
             confirm_rx: None,
             journals_dismissed: false,
@@ -339,6 +359,7 @@ impl App {
                     source: format!("D:\\Games\\Example{}", index),
                     dest: format!("E:\\Backup\\Example{}", index),
                     backup: format!("D:\\Games\\.linkerino-backup-{:08x}", index),
+                    leftover: String::new(),
                 })
                 .collect();
         }
@@ -414,31 +435,50 @@ impl App {
         }
     }
 
+    /// Schedules the check of the typed pair. The answer for the older text must not stay on screen:
+    /// the start button would then look ready for a pair that was never checked.
     fn refresh_preview(&mut self) {
-        if self.source.trim().is_empty() || self.dest.trim().is_empty() {
-            self.preview.clear();
-            self.preview_error.clear();
-            self.preview_rx = None;
-            self.confirm = None;
-            self.confirm_rx = None;
-            return;
-        }
-        // The check touches the disk (a network path can take seconds), so it runs in the
-        // background and only the answer for the latest request is shown.
-        // A pending confirmation belongs to the old paths and must not be used any more.
         self.confirm = None;
         self.confirm_rx = None;
+        self.preview.clear();
+        if self.source.trim().is_empty() || self.dest.trim().is_empty() {
+            self.preview_error.clear();
+            self.preview_rx = None;
+            self.preview_wanted = false;
+            self.preview_due = None;
+            return;
+        }
         self.preview_gen += 1;
+        self.preview_wanted = true;
+        self.preview_due = Some(std::time::Instant::now() + std::time::Duration::from_millis(220));
+    }
+
+    /// Starts the scheduled check when the typing stopped and no other check is running: one
+    /// request at a time, so a slow or unreachable path cannot leave a queue of threads behind.
+    fn start_preview_if_due(&mut self) {
+        if self.preview_rx.is_some() || !self.preview_wanted {
+            return;
+        }
+        let Some(due) = self.preview_due else { return };
+        if std::time::Instant::now() < due {
+            return;
+        }
+        self.preview_wanted = false;
+        self.preview_due = None;
         let generation = self.preview_gen;
         let source = self.source.clone();
         let dest = self.dest.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
+            // The dialog start folder is resolved here as well: it touches the disk, and the window
+            // must not wait for it.
+            let source_start = App::browse_start(&source);
+            let dest_start = App::browse_start(&dest);
             let plan = engine::build_plan(&source, &dest);
             let answer = if plan.valid {
-                (generation, plan.dest_final.clone(), String::new())
+                PreviewAnswer { generation, dest: plan.dest_final.clone(), error: String::new(), source_start, dest_start }
             } else {
-                (generation, String::new(), plan.error.clone())
+                PreviewAnswer { generation, dest: String::new(), error: plan.error.clone(), source_start, dest_start }
             };
             let _ = tx.send(answer);
         });
@@ -447,22 +487,32 @@ impl App {
 
     fn pump_preview(&mut self) {
         let mut answer = None;
+        let mut finished = false;
         if let Some(rx) = &self.preview_rx {
-            if let Ok(value) = rx.try_recv() {
-                answer = Some(value);
+            match rx.try_recv() {
+                Ok(value) => answer = Some(value),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => finished = true,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
-        if let Some((generation, dest_final, error)) = answer {
+        if finished {
+            // The thread is gone without an answer: stop polling it, or the window would keep
+            // waking up for a channel that can never deliver.
             self.preview_rx = None;
-            if generation != self.preview_gen {
+        }
+        if let Some(answer) = answer {
+            self.preview_rx = None;
+            if answer.generation != self.preview_gen {
                 return;
             }
-            if error.is_empty() {
-                self.preview = dest_final;
+            self.source_start = answer.source_start;
+            self.dest_start = answer.dest_start;
+            if answer.error.is_empty() {
+                self.preview = answer.dest;
                 self.preview_error.clear();
             } else {
                 self.preview.clear();
-                self.preview_error = error;
+                self.preview_error = answer.error;
             }
         }
     }
@@ -576,7 +626,15 @@ impl App {
         }
     }
 
-    fn card(ui: &mut egui::Ui, palette: &Palette, title: &str, value: &mut String, browse: bool, message: &mut Option<String>) -> bool {
+    fn card(
+        ui: &mut egui::Ui,
+        palette: &Palette,
+        title: &str,
+        value: &mut String,
+        browse: bool,
+        start: Option<PathBuf>,
+        message: &mut Option<String>,
+    ) -> bool {
         let mut changed = false;
         egui::Frame::none()
             .fill(palette.surface)
@@ -606,8 +664,9 @@ impl App {
                             egui::Button::new(egui::RichText::new("Обзор…").size(11.0)),
                         );
                         if button.clicked() {
-                            let start = App::browse_start(value);
-                            match App::browse("Выберите папку", start) {
+                            // The start folder comes from the background check: looking it up here
+                            // would touch the disk on the window thread.
+                            match App::browse("Выберите папку", start.clone()) {
                                 Some(Ok(picked)) => {
                                     *value = picked;
                                     changed = true;
@@ -679,10 +738,16 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.pump();
+        self.start_preview_if_due();
         self.pump_preview();
         self.pump_journals();
-        // While a background answer is pending, wake up regularly: there is no event for it.
-        if self.preview_rx.is_some() || self.journals_rx.is_some() || self.confirm_rx.is_some() {
+        // While a check is scheduled or a background answer is pending, wake up regularly: there is
+        // no event for either of them.
+        if self.preview_rx.is_some()
+            || self.preview_wanted
+            || self.journals_rx.is_some()
+            || self.confirm_rx.is_some()
+        {
             ctx.request_repaint_after(std::time::Duration::from_millis(60));
         }
         if self.running {
@@ -747,9 +812,25 @@ impl eframe::App for App {
                     .max_height(scroll_height)
                     .show(ui, |ui| {
                         let mut picked_error = None;
-                        let mut changed = App::card(ui, &self.palette, "ОТКУДА", &mut self.source, true, &mut picked_error);
+                        let mut changed = App::card(
+                            ui,
+                            &self.palette,
+                            "ОТКУДА",
+                            &mut self.source,
+                            true,
+                            self.source_start.clone(),
+                            &mut picked_error,
+                        );
                         ui.add_space(4.0);
-                        changed |= App::card(ui, &self.palette, "КУДА", &mut self.dest, true, &mut picked_error);
+                        changed |= App::card(
+                            ui,
+                            &self.palette,
+                            "КУДА",
+                            &mut self.dest,
+                            true,
+                            self.dest_start.clone(),
+                            &mut picked_error,
+                        );
                         if let Some(error) = picked_error {
                             self.preview_error = error;
                             self.preview.clear();
@@ -917,11 +998,14 @@ impl eframe::App for App {
                     ui.add_space(4.0);
                     egui::ScrollArea::vertical().max_height(146.0).auto_shrink([false, false]).show(ui, |ui| {
                         for journal in self.journals.iter().take(100) {
-                            let text = if journal.source.is_empty() {
+                            let mut text = if journal.source.is_empty() {
                                 journal.state_text().to_string()
                             } else {
                                 format!("{} — {}", journal.state_text(), shorten_path(&journal.source, 58))
                             };
+                            if !journal.leftover.is_empty() {
+                                text.push_str(&format!(" · остаток: {}", shorten_path(&journal.leftover, 44)));
+                            }
                             ui.add(
                                 egui::Label::new(egui::RichText::new(text).monospace().size(10.5)).truncate(),
                             );
@@ -1332,12 +1416,13 @@ fn run_journals(json: bool) -> i32 {
             .iter()
             .map(|journal| {
                 format!(
-                    "{{\"path\":\"{}\",\"state\":\"{}\",\"source\":\"{}\",\"dest\":\"{}\",\"backup\":\"{}\"}}",
+                    "{{\"path\":\"{}\",\"state\":\"{}\",\"source\":\"{}\",\"dest\":\"{}\",\"backup\":\"{}\",\"leftover\":\"{}\"}}",
                     json_escape(&journal.path.display().to_string()),
                     json_escape(&journal.state),
                     json_escape(&journal.source),
                     json_escape(&journal.dest),
-                    json_escape(&journal.backup)
+                    json_escape(&journal.backup),
+                    json_escape(&journal.leftover)
                 )
             })
             .collect();
@@ -1359,6 +1444,9 @@ fn run_journals(json: bool) -> i32 {
             }
             if !journal.backup.is_empty() {
                 cli_out(&format!("  резерв: {}", journal.backup));
+            }
+            if !journal.leftover.is_empty() {
+                cli_out(&format!("  остаток: {}", journal.leftover));
             }
         }
     }

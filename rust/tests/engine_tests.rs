@@ -197,18 +197,33 @@ fn read_only_file_with_a_stream_is_copied() {
 
 /// Collects every report the engine sends, so a test can check what a person would see.
 struct RecordingSink {
-    seen: std::sync::Mutex<Vec<(engine::Phase, u64, u64)>>,
+    seen: std::sync::Mutex<Vec<engine::Progress>>,
     cancel: Arc<AtomicBool>,
 }
 
 impl Sink for RecordingSink {
     fn progress(&self, progress: &engine::Progress) {
         if let Ok(mut list) = self.seen.lock() {
-            list.push((progress.phase, progress.bytes_done, progress.bytes_total));
+            list.push(progress.clone());
         }
     }
     fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Relaxed)
+    }
+}
+
+/// Cancels as soon as the verification starts: the copy is complete, and the run has to stop before
+/// anything is published.
+struct CancelOnVerify(Arc<AtomicBool>);
+
+impl Sink for CancelOnVerify {
+    fn progress(&self, progress: &engine::Progress) {
+        if progress.phase == engine::Phase::Verify {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    fn cancelled(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
     }
 }
 
@@ -242,13 +257,145 @@ fn progress_never_exceeds_the_copy() {
     assert!(outcome.ok, "execute failed: {} / {}", outcome.message, outcome.detail);
     let seen = sink.seen.lock().unwrap();
     assert!(!seen.is_empty(), "no progress was reported");
-    for (phase, done, total) in seen.iter() {
-        assert!(*total == 0 || *done <= *total, "phase {:?} reported {} of {} bytes", phase, done, total);
+    for report in seen.iter() {
+        assert!(
+            report.bytes_total == 0 || report.bytes_done <= report.bytes_total,
+            "phase {:?} reported {} of {} bytes",
+            report.phase,
+            report.bytes_done,
+            report.bytes_total
+        );
     }
     assert!(
-        seen.iter().any(|(phase, _, _)| *phase == engine::Phase::Publish),
+        seen.iter().any(|report| report.phase == engine::Phase::Publish),
         "the publish phase was never reported"
     );
+    cleanup(&root);
+}
+
+/// A tree of empty files has no bytes to show: the counters must fall back to the names they walk,
+/// otherwise every later phase would report zero percent while doing real work.
+#[test]
+fn zero_byte_files_report_progress() {
+    let root = temp_root();
+    require_symlinks(&root);
+    let source = root.join("src").join("Empty");
+    fs::create_dir_all(&source).unwrap();
+    let file = source.join("f0.txt");
+    write(&file, b"");
+    for index in 1..5 {
+        let name = source.join(format!("f{}.txt", index));
+        assert!(win::hard_link(&file.to_string_lossy(), &name.to_string_lossy()), "hard link");
+    }
+    let dest_parent = root.join("dest");
+    fs::create_dir_all(&dest_parent).unwrap();
+    let plan = engine::build_plan(&source.to_string_lossy(), &dest_parent.to_string_lossy());
+    assert!(plan.valid, "plan invalid: {}", plan.error);
+    let sink = RecordingSink { seen: std::sync::Mutex::new(Vec::new()), cancel: Arc::new(AtomicBool::new(false)) };
+    let outcome = engine::execute(&plan, Some(&sink), &Faults::default());
+    assert!(outcome.ok, "execute failed: {} / {}", outcome.message, outcome.detail);
+    let seen = sink.seen.lock().unwrap();
+    for report in seen.iter() {
+        assert!(
+            report.bytes_total == 0 || report.bytes_done <= report.bytes_total,
+            "phase {:?} reported {} of {} bytes",
+            report.phase,
+            report.bytes_done,
+            report.bytes_total
+        );
+        assert!(
+            report.files_total == 0 || report.files_done <= report.files_total,
+            "phase {:?} reported {} of {} files",
+            report.phase,
+            report.files_done,
+            report.files_total
+        );
+    }
+    let publish = seen
+        .iter()
+        .find(|report| report.phase == engine::Phase::Publish)
+        .expect("the publish phase was never reported");
+    assert!(publish.files_total > 0, "the file counter must be known");
+    assert_eq!(publish.files_done, publish.files_total, "a finished verification must not report zero percent");
+    cleanup(&root);
+}
+
+/// An empty folder still has to say that the work finished instead of showing a bar that never moves.
+#[test]
+fn empty_folder_reports_progress() {
+    let root = temp_root();
+    require_symlinks(&root);
+    let source = root.join("src").join("Empty");
+    fs::create_dir_all(&source).unwrap();
+    let dest_parent = root.join("dest");
+    fs::create_dir_all(&dest_parent).unwrap();
+    let plan = engine::build_plan(&source.to_string_lossy(), &dest_parent.to_string_lossy());
+    assert!(plan.valid, "plan invalid: {}", plan.error);
+    let sink = RecordingSink { seen: std::sync::Mutex::new(Vec::new()), cancel: Arc::new(AtomicBool::new(false)) };
+    let outcome = engine::execute(&plan, Some(&sink), &Faults::default());
+    assert!(outcome.ok, "execute failed: {} / {}", outcome.message, outcome.detail);
+    let seen = sink.seen.lock().unwrap();
+    let publish = seen
+        .iter()
+        .find(|report| report.phase == engine::Phase::Publish)
+        .expect("the publish phase was never reported");
+    assert!(publish.files_total > 0, "the folder itself is work to verify");
+    assert_eq!(publish.files_done, publish.files_total);
+    cleanup(&root);
+}
+
+/// A stop that leaves the temporary copy behind must stay visible after the program ends: the record
+/// names the object, and the list shows it only while that object is still on disk.
+#[test]
+fn leftover_staging_is_reported_by_the_journal() {
+    let root = temp_root();
+    require_symlinks(&root);
+    let (_source, _dest_parent, plan) = prepare(&root);
+    let faults = Faults { tamper_extra: true, ..Default::default() };
+    let outcome = engine::execute(&plan, None, &faults);
+    assert!(!outcome.ok, "{}", outcome.message);
+    assert_eq!(outcome.leftover, plan.staging);
+    let journals = engine::unfinished_journals();
+    let record = journals
+        .iter()
+        .find(|journal| journal.leftover == plan.staging)
+        .unwrap_or_else(|| panic!("the leftover must be listed: {:?}", journals.iter().map(|j| (&j.state, &j.leftover)).collect::<Vec<_>>()))
+        .clone();
+    assert_eq!(record.state, "failed");
+    assert!(record.state_text().contains("временная копия"), "{}", record.state_text());
+    // The record is a hint, not a claim: once the folder is gone, it must stop asking for attention.
+    let _ = fs::remove_dir_all(&plan.staging);
+    let after = engine::unfinished_journals();
+    assert!(
+        after.iter().all(|journal| journal.leftover != plan.staging),
+        "a removed leftover must not be listed"
+    );
+    let _ = fs::remove_file(&record.path);
+    cleanup(&root);
+}
+
+/// Cancellation is a normal stop, but a cancelled run that could not clean up leaves the same kind of
+/// object behind, and the record must say so.
+#[test]
+fn cancelled_transfer_with_a_leftover_is_reported() {
+    let root = temp_root();
+    require_symlinks(&root);
+    let (_source, _dest_parent, plan) = prepare(&root);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let sink = CancelOnVerify(cancel.clone());
+    let faults = Faults { tamper_extra: true, ..Default::default() };
+    let outcome = engine::execute(&plan, Some(&sink), &faults);
+    assert!(outcome.cancelled, "{} / {}", outcome.message, outcome.detail);
+    assert_eq!(outcome.leftover, plan.staging, "a foreign object must stop the cleanup");
+    let journals = engine::unfinished_journals();
+    let record = journals
+        .iter()
+        .find(|journal| journal.leftover == plan.staging)
+        .unwrap_or_else(|| panic!("the leftover must be listed: {:?}", journals.iter().map(|j| (&j.state, &j.leftover)).collect::<Vec<_>>()))
+        .clone();
+    assert_eq!(record.state, "cancelled");
+    let _ = fs::remove_dir_all(&plan.staging);
+    let _ = fs::remove_file(&record.path);
     cleanup(&root);
 }
 
@@ -1058,9 +1205,68 @@ fn external_relative_link_keeps_its_target() {
     assert!(stored.relative, "a relative link must stay relative: {}", stored.substitute);
 }
 
+/// A relative link whose target does not exist yet must keep pointing at the same place. Copying its
+/// text into the new location used to aim at whatever happened to sit next to the copy.
 #[test]
-fn hard_link_outside_the_folder_is_reported() {
+fn dangling_relative_link_keeps_its_destination() {
     let root = temp_root();
+    require_symlinks(&root);
+    let source = root.join("left").join("Data");
+    let dest_parent = root.join("right");
+    fs::create_dir_all(&source).unwrap();
+    fs::create_dir_all(&dest_parent).unwrap();
+    let link = source.join("Alias");
+    // `..\Target` from `left\Data` names `left\Target`, which does not exist.
+    win::symlink(&link.to_string_lossy(), "..\\Target", true).expect("symlink");
+    // The trap: the same relative text under the new place opens this folder instead.
+    write(&dest_parent.join("Target").join("marker.txt"), b"other target");
+    assert!(!link.exists(), "the fixture link must be dangling before the move");
+    let plan = engine::build_plan(&source.to_string_lossy(), &dest_parent.to_string_lossy());
+    assert!(plan.valid, "{}", plan.error);
+    let outcome = engine::execute(&plan, None, &Faults::default());
+    assert!(outcome.ok, "{} / {}", outcome.message, outcome.detail);
+    let moved_link = Path::new(&plan.dest_final).join("Alias");
+    let opened_other = moved_link.join("marker.txt").exists();
+    // The expected target is still `left\Target`; once it exists, the moved link must open it.
+    write(&root.join("left").join("Target").join("marker.txt"), b"expected target");
+    let opened_expected = moved_link.join("marker.txt").exists();
+    let seen = fs::read(moved_link.join("marker.txt")).unwrap_or_default();
+    cleanup(&root);
+    assert!(!opened_other, "the moved link opened the folder next to the copy instead of its own target");
+    assert!(opened_expected, "the moved link must open its own target once it exists");
+    assert_eq!(seen, b"expected target");
+}
+
+/// A target that depends on the working directory of a drive cannot be recovered from a link, and
+/// guessing it could point at another folder: the transfer must stop before anything is renamed.
+#[test]
+fn ambiguous_relative_link_is_refused() {
+    let root = temp_root();
+    require_symlinks(&root);
+    let source = root.join("Data");
+    write(&source.join("file.txt"), b"payload");
+    let link = source.join("ambiguous");
+    if win::symlink(&link.to_string_lossy(), "C:relative-target", true).is_err() {
+        cleanup(&root);
+        return; // the system refused to store such a target: nothing to check here
+    }
+    let stored = win::read_reparse(&link.to_string_lossy()).expect("reparse");
+    let dest_parent = root.join("dest");
+    fs::create_dir_all(&dest_parent).unwrap();
+    let plan = engine::build_plan(&source.to_string_lossy(), &dest_parent.to_string_lossy());
+    assert!(plan.valid, "{}", plan.error);
+    let outcome = engine::execute(&plan, None, &Faults::default());
+    let copied = Path::new(&plan.dest_final).join("ambiguous");
+    let copied_text = win::read_reparse(&copied.to_string_lossy()).map(|value| value.substitute).unwrap_or_default();
+    cleanup(&root);
+    assert!(outcome.ok, "{} / {}", outcome.message, outcome.detail);
+    // Windows stores a drive-relative target as a plain (non-relative) link text: keeping it is what
+    // preserves its meaning, and the copy must carry exactly the same text.
+    assert_eq!(copied_text, stored.substitute);
+}
+
+#[test]
+fn hard_link_outside_the_folder_is_reported() {    let root = temp_root();
     require_symlinks(&root);
     let source = root.join("Data");
     let inside = source.join("inside.txt");

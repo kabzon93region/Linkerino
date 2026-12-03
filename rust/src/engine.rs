@@ -213,6 +213,64 @@ fn under_or_equal(child: &str, parent: &str) -> bool {
     win::under_prefix(child, parent)
 }
 
+/// The absolute path that a relative link text names, computed from the folder that holds the link
+/// and normalised without touching the disk. `None` when the text cannot be read unambiguously:
+/// `C:name` depends on the working directory of that drive, and a link keeps nothing else that
+/// would tell where it was meant to point.
+fn relative_target(link: &str, text: &str) -> Option<String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if text.starts_with("\\\\") {
+        // A UNC name is already absolute.
+        return Some(normalize_lexical(text));
+    }
+    if text.len() >= 2 && text.as_bytes()[1] == b':' {
+        return if text[2..].starts_with('\\') { Some(normalize_lexical(text)) } else { None };
+    }
+    if let Some(rest) = text.strip_prefix('\\') {
+        // One leading backslash starts at the root of the volume that holds the link.
+        let root = win::volume_root(link)?;
+        return Some(normalize_lexical(&format!("{}{}", root.trim_end_matches('\\'), rest)));
+    }
+    Some(normalize_lexical(&win::join(&win::parent(link), text)))
+}
+
+/// Collapses `.` and `..` in an absolute path the way Windows does, without touching the disk. The
+/// root is its own parent, so `C:\..\x` is `C:\x`.
+fn normalize_lexical(path: &str) -> String {
+    let path = path.strip_prefix("\\\\?\\").unwrap_or(path);
+    let (head, rest) = if let Some(stripped) = path.strip_prefix("\\\\") {
+        let mut parts = stripped.splitn(3, '\\');
+        let server = parts.next().unwrap_or("");
+        let share = parts.next().unwrap_or("");
+        (format!("\\\\{}\\{}", server, share), parts.next().unwrap_or(""))
+    } else if path.len() >= 2 && path.as_bytes()[1] == b':' {
+        (path[..2].to_string(), &path[2..])
+    } else {
+        (String::new(), path)
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for part in rest.split('\\') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    let tail = parts.join("\\");
+    if head.is_empty() {
+        tail
+    } else if head.starts_with("\\\\") {
+        format!("{}\\{}", head.trim_end_matches('\\'), tail)
+    } else {
+        format!("{}\\{}", head, tail)
+    }
+}
+
 /// Relative path from one folder to another on the same volume: `..` for the steps they do not
 /// share, then the rest of the target. `None` when they have no common root (another drive), where
 /// no relative path can describe the target. Parts are compared the way NTFS compares names, so a
@@ -630,9 +688,20 @@ fn scan_dir(root: &str, rel: &str, depth: u32, entries: &mut Vec<Entry>, ctx: &m
             let target_text = win::normalize_target(&reparse.substitute);
             // A link that points into the folder is recreated against the new location; any other
             // link keeps its own target text. The target is resolved so a short 8.3 path and a long
-            // path to the same folder are recognised as one place, not as two.
+            // path to the same folder are recognised as one place, not as two. A relative target
+            // that does not exist yet cannot be followed, but the place it names is still known: it
+            // is built from the folder that holds the link. Copying the old text into the new
+            // location instead would quietly point at whatever sits there now.
             let resolved = if reparse.relative {
-                win::canonical(&child_plain).unwrap_or_default()
+                match win::canonical(&child_plain) {
+                    Some(value) => value,
+                    None => relative_target(&child_plain, &target_text).ok_or_else(|| {
+                        format!(
+                            "Относительная ссылка указывает на путь, который нельзя определить однозначно: {} -> {}",
+                            child_plain, target_text
+                        )
+                    })?,
+                }
             } else {
                 win::canonical(&target_text).unwrap_or_else(|| target_text.clone())
             };
@@ -1285,6 +1354,7 @@ fn verify_tree(root: &str, entries: &[Entry], ctx: &mut Ctx, caps: &Caps) -> Res
     verify_path_set(root, entries, ctx)?;
     for entry in entries {
         ctx.item = entry.rel.clone();
+        ctx.files_done += 1;
         ctx.report(false);
         verify_entry(root, entry, ctx, caps)?;
         if ctx.cancel_requested() {
@@ -1461,6 +1531,9 @@ struct Journal {
     staging: String,
     backup: String,
     files: u64,
+    /// What this run left on disk after a stop. Kept apart from `staging`/`backup`, which always
+    /// name the paths of the operation, so a reader can tell a leftover from a planned name.
+    leftover: String,
 }
 
 fn escape_value(text: &str) -> String {
@@ -1509,6 +1582,7 @@ impl Journal {
             staging: plan.staging.clone(),
             backup: plan.backup.clone(),
             files: 0,
+            leftover: String::new(),
         }
     }
 
@@ -1531,6 +1605,7 @@ impl Journal {
         text.push_str(&format!("staging={}\n", escape_value(&self.staging)));
         text.push_str(&format!("backup={}\n", escape_value(&self.backup)));
         text.push_str(&format!("files={}\n", self.files));
+        text.push_str(&format!("leftover={}\n", escape_value(&self.leftover)));
         text.push_str(&format!("note={}\n", escape_value(note)));
         text
     }
@@ -1906,10 +1981,11 @@ fn revalidate_plan(plan: &Plan) -> Result<(), String> {
 
 /// Records a failed transfer: the message a person sees, the reason in `detail` and the state in the
 /// recovery journal.
-fn fail_transfer(outcome: &mut Outcome, journal: &Journal, message: String, detail: String, state: &str) {
+fn fail_transfer(outcome: &mut Outcome, journal: &mut Journal, message: String, detail: String, state: &str) {
     outcome.ok = false;
     outcome.message = message;
     outcome.detail = detail.clone();
+    journal.leftover = outcome.leftover.clone();
     let _ = journal.save(state, &format!("error={}", detail));
 }
 
@@ -1918,7 +1994,7 @@ fn fail_transfer(outcome: &mut Outcome, journal: &Journal, message: String, deta
 /// reason.
 fn fail_before_publish(
     outcome: &mut Outcome,
-    journal: &Journal,
+    journal: &mut Journal,
     plan: &Plan,
     staging_id: win::ObjectId,
     created: &std::collections::HashSet<win::ObjectId>,
@@ -1936,7 +2012,7 @@ fn fail_before_publish(
 #[allow(clippy::too_many_arguments)]
 fn stop_before_publish(
     outcome: &mut Outcome,
-    journal: &Journal,
+    journal: &mut Journal,
     plan: &Plan,
     staging_id: win::ObjectId,
     created: &std::collections::HashSet<win::ObjectId>,
@@ -1953,6 +2029,7 @@ fn stop_before_publish(
     outcome.cancelled = true;
     outcome.message = cancelled_message.to_string();
     outcome.detail = error.clone();
+    journal.leftover = outcome.leftover.clone();
     let _ = journal.save("cancelled", &format!("error={}", error));
 }
 
@@ -1996,7 +2073,7 @@ pub fn execute(plan: &Plan, sink: Option<&dyn Sink>, faults: &Faults) -> Outcome
     ctx.report(true);
     let probe_link = win::join(&plan.source_parent, &format!(".linkerino-probe-{}", guid()));
     if let Err(code) = win::symlink(&probe_link, &plan.dest_final, true) {
-        fail(&mut outcome, &journal, "Не удалось проверить возможность создать ссылку. Перенос не начат, данные не тронуты.".into(),
+        fail(&mut outcome, &mut journal, "Не удалось проверить возможность создать ссылку. Перенос не начат, данные не тронуты.".into(),
              win::error_text(code), "failed");
         outcome.needs_elevation = code == 1314;
         return outcome;
@@ -2005,7 +2082,7 @@ pub fn execute(plan: &Plan, sink: Option<&dyn Sink>, faults: &Faults) -> Outcome
 
     // The staging folder is created by this run and never adopted: an existing object is a failure.
     if !win::create_dir_new(&plan.staging) {
-        fail(&mut outcome, &journal, "Не удалось создать временную папку. Данные не тронуты.".into(),
+        fail(&mut outcome, &mut journal, "Не удалось создать временную папку. Данные не тронуты.".into(),
              format!("{}: {}", plan.staging, win::error_text(win::last_error())), "failed");
         return outcome;
     }
@@ -2016,7 +2093,7 @@ pub fn execute(plan: &Plan, sink: Option<&dyn Sink>, faults: &Faults) -> Outcome
         if !win::delete_dir(&plan.staging) {
             outcome.leftover = plan.staging.clone();
         }
-        fail(&mut outcome, &journal, "Не удалось подтвердить временную папку. Данные не тронуты.".into(),
+        fail(&mut outcome, &mut journal, "Не удалось подтвердить временную папку. Данные не тронуты.".into(),
              plan.staging.clone(), "failed");
         return outcome;
     };
@@ -2036,7 +2113,7 @@ pub fn execute(plan: &Plan, sink: Option<&dyn Sink>, faults: &Faults) -> Outcome
     ctx.report(true);
     let mut entries: Vec<Entry> = Vec::new();
     if let Err(error) = scan_dir(&plan.source, "", 0, &mut entries, &mut ctx) {
-        stop_before_publish(&mut outcome, &journal, plan, staging_id, &created, ctx.cancelled,
+        stop_before_publish(&mut outcome, &mut journal, plan, staging_id, &created, ctx.cancelled,
             "Отменено до изменения исходной папки. Оригинал на месте.",
             "Перенос остановлен до копирования: неподдерживаемые объекты. Оригинал не изменён.",
             error);
@@ -2046,14 +2123,14 @@ pub fn execute(plan: &Plan, sink: Option<&dyn Sink>, faults: &Faults) -> Outcome
     let caps = match probe_caps(&plan.dest_parent) {
         Ok(value) => value,
         Err(error) => {
-            fail_before_publish(&mut outcome, &journal, plan, staging_id, &created,
+            fail_before_publish(&mut outcome, &mut journal, plan, staging_id, &created,
                                 "Новое место недоступно для записи. Оригинал не изменён.", error);
             return outcome;
         }
     };
     let has_links = entries.iter().any(|e| e.reparse.is_some());
     if has_links && !caps.reparse {
-        fail_before_publish(&mut outcome, &journal, plan, staging_id, &created,
+        fail_before_publish(&mut outcome, &mut journal, plan, staging_id, &created,
                            "В папке есть ссылки, а на новом месте их создать нельзя. Оригинал не изменён.",
                            format!("Файловая система назначения ({}) не поддерживает ссылки. Выберите диск NTFS.", caps.fs));
         return outcome;
@@ -2087,14 +2164,14 @@ pub fn execute(plan: &Plan, sink: Option<&dyn Sink>, faults: &Faults) -> Outcome
         .filter(|entry| !entry.is_dir && entry.reparse.is_none() && !entry.streams.is_empty())
         .count();
     if !caps.streams && files_with_streams > 0 {
-        fail_before_publish(&mut outcome, &journal, plan, staging_id, &created,
+        fail_before_publish(&mut outcome, &mut journal, plan, staging_id, &created,
                             "В папке есть именованные потоки, а новое место их не поддерживает. Оригинал не изменён.",
                             format!("Файлов с потоками: {}. Файловая система назначения: {}.", files_with_streams, caps.fs));
         return outcome;
     }
     let dirs_with_streams = entries.iter().filter(|entry| entry.is_dir && !entry.streams.is_empty()).count();
     if !caps.dir_streams && dirs_with_streams > 0 {
-        fail_before_publish(&mut outcome, &journal, plan, staging_id, &created,
+        fail_before_publish(&mut outcome, &mut journal, plan, staging_id, &created,
                             "В папке есть потоки каталогов, а новое место их не поддерживает. Оригинал не изменён.",
                             format!("Каталогов с потоками: {}. Файловая система назначения: {}.", dirs_with_streams, caps.fs));
         return outcome;
@@ -2132,18 +2209,20 @@ pub fn execute(plan: &Plan, sink: Option<&dyn Sink>, faults: &Faults) -> Outcome
             }
             continue;
         }
+        // Every name is visited by the copy loop, including the extra names of a hard-linked
+        // object: the file counter must describe that work, not only the objects that hold data.
+        total_files += 1;
         if entry.hardlink_primary.is_some() && caps.hardlinks {
             continue;
         }
         total_bytes += entry.size + entry.streams.iter().map(|s| s.size).sum::<u64>();
-        total_files += 1;
     }
     ctx.bytes_total = total_bytes;
     ctx.files_total = total_files;
     let free = if faults.low_space { Some(0) } else { win::free_space(&plan.dest_parent) };
     if let Some(free) = free {
         if total_bytes > free {
-            fail_before_publish(&mut outcome, &journal, plan, staging_id, &created,
+            fail_before_publish(&mut outcome, &mut journal, plan, staging_id, &created,
                                 "На новом диске недостаточно свободного места. Оригинал не изменён.",
                                 format!("Нужно {} байт, свободно {}", total_bytes, free));
             return outcome;
@@ -2157,7 +2236,7 @@ pub fn execute(plan: &Plan, sink: Option<&dyn Sink>, faults: &Faults) -> Outcome
     ctx.files_done = 0;
     ctx.report(true);
     if let Err(error) = copy_tree(plan, &mut entries, &mut ctx, faults, &caps, &mut created) {
-        stop_before_publish(&mut outcome, &journal, plan, staging_id, &created, ctx.cancelled,
+        stop_before_publish(&mut outcome, &mut journal, plan, staging_id, &created, ctx.cancelled,
             "Отменено до изменения исходной папки. Оригинал на месте.",
             "Копирование не завершено. Оригинал не изменён.",
             error);
@@ -2198,22 +2277,25 @@ pub fn execute(plan: &Plan, sink: Option<&dyn Sink>, faults: &Faults) -> Outcome
     ctx.phase = Phase::Verify;
     ctx.bytes_done = 0;
     ctx.bytes_total = verify_bytes;
+    // A tree of empty files has no bytes to show: the verification still walks every name, so its
+    // own file counter keeps the bar moving instead of leaving it at zero.
     ctx.files_done = 0;
+    ctx.files_total = entries.len() as u64;
     ctx.report(true);
     if let Err(error) = verify_tree(&plan.staging, &entries, &mut ctx, &caps) {
-        stop_before_publish(&mut outcome, &journal, plan, staging_id, &created, ctx.cancelled,
+        stop_before_publish(&mut outcome, &mut journal, plan, staging_id, &created, ctx.cancelled,
             "Отменено во время сверки. Оригинал на месте.",
             "Сверка копии не прошла. Оригинал не изменён.",
             error);
         return outcome;
     }
     if faults.verify_mismatch {
-        fail_before_publish(&mut outcome, &journal, plan, staging_id, &created,
+        fail_before_publish(&mut outcome, &mut journal, plan, staging_id, &created,
                            "Сверка копии не прошла. Оригинал не изменён.", "Тестовый сбой сверки".into());
         return outcome;
     }
     if let Err(error) = verify_source_unchanged(plan, &entries, &mut ctx) {
-        stop_before_publish(&mut outcome, &journal, plan, staging_id, &created, ctx.cancelled,
+        stop_before_publish(&mut outcome, &mut journal, plan, staging_id, &created, ctx.cancelled,
             "Отменено во время повторной проверки. Оригинал на месте.",
             "Исходная папка изменилась во время переноса. Оригинал не тронут.",
             error);
@@ -2226,13 +2308,16 @@ pub fn execute(plan: &Plan, sink: Option<&dyn Sink>, faults: &Faults) -> Outcome
         outcome.cancelled = true;
         outcome.message = "Отменено до переключения. Оригинал на месте.".into();
         outcome.detail = "Отменено пользователем".into();
+        // The cleanup can leave an object behind: the record has to name it, or the next start
+        // would not show what stayed on disk.
+        journal.leftover = outcome.leftover.clone();
         let _ = journal.save("cancelled", "cancelled before publish");
         return outcome;
     }
     // The last point where nothing is renamed yet: the record of a verified copy must exist before
     // the folder name starts changing, otherwise a crash would leave an unexplained staging folder.
     if let Err(error) = journal.save("verified", &format!("files={}", total_files)) {
-        fail_before_publish(&mut outcome, &journal, plan, staging_id, &created,
+        fail_before_publish(&mut outcome, &mut journal, plan, staging_id, &created,
                            "Журнал восстановления не записан, поэтому перенос остановлен до публикации. Оригинал не изменён.",
                            error);
         return outcome;
@@ -2245,13 +2330,13 @@ pub fn execute(plan: &Plan, sink: Option<&dyn Sink>, faults: &Faults) -> Outcome
     ctx.report(true);
     if !win::move_path_through(&plan.staging, &plan.dest_final, false) {
         outcome.leftover = plan.staging.clone();
-        fail(&mut outcome, &journal, "Не удалось опубликовать копию. Оригинал не изменён, копия сохранена.".into(),
+        fail(&mut outcome, &mut journal, "Не удалось опубликовать копию. Оригинал не изменён, копия сохранена.".into(),
              win::error_text(win::last_error()), "failed");
         return outcome;
     }
     let Some(dest_info) = win::file_info(&plan.dest_final, false) else {
         outcome.leftover = plan.dest_final.clone();
-        fail(&mut outcome, &journal, "Копия опубликована, но проверить её не удалось. Оригинал не изменён.".into(),
+        fail(&mut outcome, &mut journal, "Копия опубликована, но проверить её не удалось. Оригинал не изменён.".into(),
              String::new(), "published");
         return outcome;
     };
@@ -2261,7 +2346,7 @@ pub fn execute(plan: &Plan, sink: Option<&dyn Sink>, faults: &Faults) -> Outcome
     if let Err(error) = journal.save("published", "") {
         // The destination exists but cannot be described in the journal: stop before the rename.
         outcome.leftover = plan.dest_final.clone();
-        fail(&mut outcome, &journal, "Копия опубликована, но журнал восстановления не записан. Исходная папка не изменена.".into(),
+        fail(&mut outcome, &mut journal, "Копия опубликована, но журнал восстановления не записан. Исходная папка не изменена.".into(),
              error, "published");
         return outcome;
     }
@@ -2273,7 +2358,7 @@ pub fn execute(plan: &Plan, sink: Option<&dyn Sink>, faults: &Faults) -> Outcome
     ctx.report(true);
     if !win::move_path_through(&plan.source, &plan.backup, false) {
         outcome.leftover = plan.dest_final.clone();
-        fail(&mut outcome, &journal, "Копия готова, но переименовать оригинал не удалось. Исходная папка не изменена.".into(),
+        fail(&mut outcome, &mut journal, "Копия готова, но переименовать оригинал не удалось. Исходная папка не изменена.".into(),
              win::error_text(win::last_error()), "published");
         return outcome;
     }
@@ -2281,7 +2366,7 @@ pub fn execute(plan: &Plan, sink: Option<&dyn Sink>, faults: &Faults) -> Outcome
         // Without a record of the backup the situation cannot be explained later: undo the rename.
         let restored = win::move_path(&plan.backup, &plan.source, false);
         outcome.leftover = if restored { plan.dest_final.clone() } else { plan.backup.clone() };
-        fail(&mut outcome, &journal,
+        fail(&mut outcome, &mut journal,
              if restored {
                  "Журнал восстановления недоступен, поэтому перенос остановлен. Исходная папка на месте.".into()
              } else {
@@ -2293,7 +2378,7 @@ pub fn execute(plan: &Plan, sink: Option<&dyn Sink>, faults: &Faults) -> Outcome
     if let Err(error) = journal.save("linking", "") {
         let restored = win::move_path_through(&plan.backup, &plan.source, false);
         outcome.leftover = if restored { plan.dest_final.clone() } else { plan.backup.clone() };
-        fail(&mut outcome, &journal,
+        fail(&mut outcome, &mut journal,
              if restored {
                  "Журнал восстановления недоступен, поэтому ссылка не создавалась. Исходная папка на месте.".into()
              } else {
@@ -2312,14 +2397,14 @@ pub fn execute(plan: &Plan, sink: Option<&dyn Sink>, faults: &Faults) -> Outcome
         let (message, leftover) = undo_link(plan, dest_id, true);
         let state = if leftover == plan.backup { "relink-failed-leftover" } else { "relink-failed" };
         outcome.leftover = leftover;
-        fail(&mut outcome, &journal, message, detail, state);
+        fail(&mut outcome, &mut journal, message, detail, state);
         return outcome;
     }
     if !link_still_valid(&plan.source, &plan.dest_final, dest_id) {
         let (message, leftover) = undo_link(plan, dest_id, false);
         let state = if leftover == plan.backup { "relink-failed-leftover" } else { "relink-failed" };
         outcome.leftover = leftover;
-        fail(&mut outcome, &journal, message, String::new(), state);
+        fail(&mut outcome, &mut journal, message, String::new(), state);
         return outcome;
     }
     if let Err(error) = journal.save("linked", "") {
@@ -2340,7 +2425,7 @@ pub fn execute(plan: &Plan, sink: Option<&dyn Sink>, faults: &Faults) -> Outcome
     ctx.report(true);
     if !link_still_valid(&plan.source, &plan.dest_final, dest_id) {
         outcome.leftover = plan.backup.clone();
-        fail(&mut outcome, &journal, "Ссылка на старом месте недоступна, старый экземпляр не удалён. Данные сохранены.".into(),
+        fail(&mut outcome, &mut journal, "Ссылка на старом месте недоступна, старый экземпляр не удалён. Данные сохранены.".into(),
              String::new(), "link-lost");
         return outcome;
     }
@@ -2508,6 +2593,8 @@ pub struct JournalSummary {
     pub source: String,
     pub dest: String,
     pub backup: String,
+    /// The object this run left on disk, when the record names one that still exists.
+    pub leftover: String,
 }
 
 impl JournalSummary {
@@ -2525,6 +2612,7 @@ impl JournalSummary {
             "link-lost" => "ссылка перестала работать, резерв сохранён",
             "relink-failed" => "копия осталась на новом месте, ссылка не создана",
             "relink-failed-leftover" => "исходное имя не вернулось, данные в двух местах",
+            "failed" | "cancelled" => "перенос остановлен, временная копия осталась",
             "unreadable" => "запись журнала не читается",
             _ => "состояние неизвестно",
         }
@@ -2584,17 +2672,25 @@ pub fn unfinished_journals() -> Vec<JournalSummary> {
                 });
                 continue;
             };
-            let state = journal_field(&text, "state");
-            // An empty state means the record was cut short, so it needs attention too.
-            if !state.is_empty() && !ATTENTION_STATES.contains(&state) {
+            let recorded_state = journal_field(&text, "state");
+            // An empty state means the record was cut short: that always needs attention, and the
+            // synthetic state below is only a name for it.
+            let cut_short = recorded_state.is_empty();
+            let state = if cut_short { "unreadable".to_string() } else { recorded_state.to_string() };
+            // The recorded leftover is a hint, not proof: it is reported only while the object is
+            // still there, so a folder that a person already removed does not keep the record alive.
+            let recorded = unescape_value(journal_field(&text, "leftover"));
+            let leftover = if recorded.is_empty() || !win::path_exists(&recorded) { String::new() } else { recorded };
+            if !cut_short && leftover.is_empty() && !ATTENTION_STATES.contains(&state.as_str()) {
                 continue;
             }
             result.push(JournalSummary {
                 path: item.path(),
-                state: if state.is_empty() { "unreadable".to_string() } else { state.to_string() },
+                state,
                 source: unescape_value(journal_field(&text, "source")),
                 dest: unescape_value(journal_field(&text, "dest")),
                 backup: unescape_value(journal_field(&text, "backup")),
+                leftover,
             });
         }
     }
