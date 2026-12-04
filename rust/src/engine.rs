@@ -2351,8 +2351,9 @@ pub fn execute(plan: &Plan, sink: Option<&dyn Sink>, faults: &Faults) -> Outcome
         return outcome;
     }
 
-    // Relink. The intention to create a link is recorded before the original is renamed, so a
-    // crash at any point leaves a state that matches what a person will actually find on disk.
+    // Relink. Each change on disk is recorded right after it happens, and the intention to create
+    // the link is recorded before the link itself is made, so a crash at any point leaves a state
+    // that matches what a person will actually find on disk.
     ctx.phase = Phase::Link;
     ctx.item = plan.source.clone();
     ctx.report(true);

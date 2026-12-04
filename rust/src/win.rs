@@ -559,7 +559,7 @@ pub struct Reparse {
 }
 
 fn read_unicode(raw: &[u8], base: usize, offset: usize, length: usize) -> Result<String, u32> {
-    // 0x1B: ERROR_INVALID_DATA - a malformed reparse buffer must never be read past its end.
+    // 0x0D: ERROR_INVALID_DATA - a malformed reparse buffer must never be read past its end.
     const INVALID_DATA: u32 = 0x0000000D;
     if length % 2 != 0 {
         return Err(INVALID_DATA);
