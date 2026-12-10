@@ -412,6 +412,77 @@ fn destination_collision_is_rejected() {
     cleanup(&root);
 }
 
+/// A destination folder that does not exist yet is what a person types most often: the transfer
+/// creates it, and the preview only shows where the copy will land.
+#[test]
+fn missing_destination_parent_is_created() {
+    let root = temp_root();
+    require_symlinks(&root);
+    let source = root.join("src").join("Data");
+    write(&source.join("file.txt"), b"payload");
+    let dest_parent = root.join("drop").join("deeper").join("place");
+    let plan = engine::build_plan(&source.to_string_lossy(), &dest_parent.to_string_lossy());
+    assert!(plan.valid, "{}", plan.error);
+    assert!(!win::path_exists(&dest_parent.to_string_lossy()), "the preview must not create the folder");
+    let outcome = engine::execute(&plan, None, &Faults::default());
+    assert!(outcome.ok, "{} / {}", outcome.message, outcome.detail);
+    assert!(win::is_dir(&dest_parent.to_string_lossy()), "the destination must be created");
+    assert_eq!(read(&Path::new(&plan.dest_final).join("file.txt")), b"payload");
+    assert!(win::is_reparse(&source.to_string_lossy()), "the source must become a link");
+    cleanup(&root);
+}
+
+/// A file standing in the middle of the typed path is refused before the copy, not after it.
+#[test]
+fn destination_path_through_a_file_is_refused() {
+    let root = temp_root();
+    require_symlinks(&root);
+    let source = root.join("src").join("Data");
+    write(&source.join("file.txt"), b"payload");
+    let blocker = root.join("blocker.txt");
+    write(&blocker, b"not a folder");
+    let plan = engine::build_plan(&source.to_string_lossy(), &blocker.join("deeper").to_string_lossy());
+    let source_is_link = win::is_reparse(&source.to_string_lossy());
+    cleanup(&root);
+    assert!(!plan.valid, "a file in the destination path must be refused");
+    assert!(plan.error.contains("стоит файл"), "unexpected: {}", plan.error);
+    assert!(!source_is_link);
+}
+
+/// The missing tail must not sneak the destination inside the folder that is being moved.
+#[test]
+fn missing_destination_inside_the_source_is_refused() {
+    let root = temp_root();
+    require_symlinks(&root);
+    let source = root.join("src").join("Data");
+    write(&source.join("file.txt"), b"payload");
+    let dest_parent = source.join("sub").join("deeper");
+    let plan = engine::build_plan(&source.to_string_lossy(), &dest_parent.to_string_lossy());
+    cleanup(&root);
+    assert!(!plan.valid, "a destination inside the source must be refused");
+    assert!(plan.error.contains("внутри переносимой папки"), "unexpected: {}", plan.error);
+}
+
+/// The created chain is the place the person chose: a stop before publishing leaves it in place and
+/// the original untouched.
+#[test]
+fn failed_transfer_keeps_the_created_destination_folder() {
+    let root = temp_root();
+    require_symlinks(&root);
+    let source = root.join("src").join("Data");
+    write(&source.join("file.txt"), b"payload");
+    let dest_parent = root.join("drop").join("deeper");
+    let plan = engine::build_plan(&source.to_string_lossy(), &dest_parent.to_string_lossy());
+    assert!(plan.valid, "{}", plan.error);
+    let outcome = engine::execute(&plan, None, &Faults { copy_failure: true, ..Default::default() });
+    assert!(!outcome.ok, "{}", outcome.message);
+    let kept = win::is_dir(&dest_parent.to_string_lossy());
+    let source_kept = read(&source.join("file.txt")) == b"payload";
+    cleanup(&root);
+    assert!(kept, "the chosen destination must stay on disk");
+    assert!(source_kept, "the original must be untouched");
+}
+
 #[test]
 fn symlink_inside_tree_is_recreated() {
     let root = temp_root();

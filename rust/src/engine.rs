@@ -331,6 +331,66 @@ fn check_volume(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The deepest folder that already exists on the way to `path`, if any.
+fn existing_ancestor(path: &str) -> Option<String> {
+    let mut probe = path.to_string();
+    for _ in 0..64 {
+        if win::is_dir(&probe) {
+            return Some(probe);
+        }
+        let parent = win::parent(&probe);
+        if parent.is_empty() || parent == probe {
+            return None;
+        }
+        probe = parent;
+    }
+    None
+}
+
+/// The absolute destination folder, whether it exists or not: the deepest existing ancestor is
+/// canonicalised and the missing tail is kept as typed. The tail is refused when a file stands in
+/// the way, because that would fail only after the copy had already started.
+fn destination_future(text: &str) -> Result<String, String> {
+    let resolved = resolve_future(Path::new(text))
+        .ok_or_else(|| format!("Не удалось открыть папку назначения: {}. Проверьте букву диска и путь.", text))?;
+    let ancestor = existing_ancestor(&resolved)
+        .ok_or_else(|| format!("Не удалось найти существующую папку на пути назначения: {}", text))?;
+    let tail = resolved.strip_prefix(&ancestor).unwrap_or("").trim_start_matches('\\');
+    let mut current = ancestor;
+    for part in tail.split('\\').filter(|part| !part.is_empty()) {
+        current = win::join(&current, part);
+        if win::path_exists(&current) && !win::is_dir(&current) {
+            return Err(format!("На пути к папке назначения стоит файл: {}", current));
+        }
+    }
+    Ok(resolved)
+}
+
+/// Creates only the missing levels of the destination folder, from the deepest existing one down.
+/// The folder is the place the person chose, so it stays on disk even if the transfer stops later.
+fn create_destination_dirs(dest_parent: &str) -> Result<(), String> {
+    if win::is_dir(dest_parent) {
+        return Ok(());
+    }
+    let ancestor = existing_ancestor(dest_parent)
+        .ok_or_else(|| format!("Не удалось найти существующую папку на пути {}", dest_parent))?;
+    let tail = dest_parent.strip_prefix(&ancestor).unwrap_or("").trim_start_matches('\\');
+    let mut current = ancestor;
+    for part in tail.split('\\').filter(|part| !part.is_empty()) {
+        current = win::join(&current, part);
+        if win::is_dir(&current) {
+            continue;
+        }
+        if win::path_exists(&current) {
+            return Err(format!("На пути назначения стоит файл: {}", current));
+        }
+        if !win::create_dir(&current) {
+            return Err(format!("Не удалось создать папку {}: {}", current, win::error_text(win::last_error())));
+        }
+    }
+    Ok(())
+}
+
 pub fn build_plan(source_input: &str, dest_input: &str) -> Plan {
     let mut plan = Plan::default();
     let source_text = trim_input(source_input);
@@ -357,9 +417,15 @@ pub fn build_plan(source_input: &str, dest_input: &str) -> Plan {
         plan.error = format!("Не удалось открыть исходную папку: {}", win::error_text(win::last_error()));
         return plan;
     };
-    let Some(dest_parent) = win::canonical(&dest_text) else {
-        plan.error = format!("Не удалось открыть папку назначения: {}", win::error_text(win::last_error()));
-        return plan;
+    // The destination folder may not exist yet: the transfer creates it, so the plan resolves the
+    // nearest existing ancestor and keeps the missing tail as typed. The window calls this on every
+    // keystroke, so nothing here touches the disk.
+    let dest_parent = match destination_future(&dest_text) {
+        Ok(value) => value,
+        Err(error) => {
+            plan.error = error;
+            return plan;
+        }
     };
     if source.len() <= 3 {
         plan.error = format!("Нельзя переносить корень диска: {}", source);
@@ -373,7 +439,7 @@ pub fn build_plan(source_input: &str, dest_input: &str) -> Plan {
         plan.error = format!("Исходный путь должен быть папкой: {}", source);
         return plan;
     }
-    if !win::is_dir(&dest_parent) {
+    if win::path_exists(&dest_parent) && !win::is_dir(&dest_parent) {
         plan.error = format!("Место назначения должно быть папкой: {}", dest_parent);
         return plan;
     }
@@ -414,7 +480,10 @@ pub fn build_plan(source_input: &str, dest_input: &str) -> Plan {
             }
         }
     }
-    if let Err(error) = check_volume(&source).and_then(|_| check_volume(&dest_parent)) {
+    // The volume checks run on the deepest existing folder: the missing tail is created later, and
+    // its volume is the one that holds that folder.
+    let dest_volume_path = existing_ancestor(&dest_parent).unwrap_or_else(|| dest_parent.clone());
+    if let Err(error) = check_volume(&source).and_then(|_| check_volume(&dest_volume_path)) {
         plan.error = error;
         return plan;
     }
@@ -445,13 +514,18 @@ pub fn build_plan(source_input: &str, dest_input: &str) -> Plan {
         plan.error = format!("Не удалось прочитать исходную папку: {}", source);
         return plan;
     };
-    let Some(dest_info) = win::file_info(&dest_parent, true) else {
-        plan.valid = false;
-        plan.error = format!("Не удалось прочитать папку назначения: {}", dest_parent);
-        return plan;
-    };
     plan.source_id = source_info.id();
-    plan.dest_parent_id = dest_info.id();
+    // A destination that does not exist yet has no identity to remember: the run creates it and the
+    // plan keeps a zero id, which `revalidate_plan` reads as "must still be absent".
+    match win::file_info(&dest_parent, true) {
+        Some(dest_info) => plan.dest_parent_id = dest_info.id(),
+        None if win::path_exists(&dest_parent) => {
+            plan.valid = false;
+            plan.error = format!("Не удалось прочитать папку назначения: {}", dest_parent);
+            return plan;
+        }
+        None => {}
+    }
     // Reported here so the window and the command line refuse the pair before the confirmation.
     if let Some(error) = check_journal_placement(&plan) {
         plan.valid = false;
@@ -1939,17 +2013,22 @@ fn revalidate_plan(plan: &Plan) -> Result<(), String> {
     if source.id() != plan.source_id {
         return Err(format!("Исходная папка была заменена после проверки: {}", plan.source));
     }
-    let Some(dest) = win::file_info(&plan.dest_parent, true) else {
-        return Err(format!("Папка назначения недоступна: {}", plan.dest_parent));
-    };
-    if dest.attrs & win::FILE_ATTRIBUTE_DIRECTORY == 0 {
-        return Err(format!("Место назначения больше не папка: {}", plan.dest_parent));
-    }
-    if dest.attrs & win::FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(format!("Место назначения стало ссылкой: {}", plan.dest_parent));
-    }
-    if dest.id() != plan.dest_parent_id {
-        return Err(format!("Папка назначения была заменена после проверки: {}", plan.dest_parent));
+    // The destination may legitimately not exist yet: the approved plan said "create this folder".
+    if win::path_exists(&plan.dest_parent) {
+        let Some(dest) = win::file_info(&plan.dest_parent, true) else {
+            return Err(format!("Папка назначения недоступна: {}", plan.dest_parent));
+        };
+        if dest.attrs & win::FILE_ATTRIBUTE_DIRECTORY == 0 {
+            return Err(format!("Место назначения больше не папка: {}", plan.dest_parent));
+        }
+        if dest.attrs & win::FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(format!("Место назначения стало ссылкой: {}", plan.dest_parent));
+        }
+        if dest.id() != plan.dest_parent_id {
+            return Err(format!("Папка назначения была заменена после проверки: {}", plan.dest_parent));
+        }
+    } else if plan.dest_parent_id != win::ObjectId::default() {
+        return Err(format!("Папка назначения исчезла после проверки: {}", plan.dest_parent));
     }
     if win::path_exists(&plan.dest_final) {
         return Err(format!("На новом месте уже есть объект: {}", plan.dest_final));
@@ -1957,8 +2036,13 @@ fn revalidate_plan(plan: &Plan) -> Result<(), String> {
     let Some(source_now) = win::canonical(&plan.source) else {
         return Err(format!("Не удалось открыть исходную папку: {}", plan.source));
     };
-    let Some(dest_now) = win::canonical(&plan.dest_parent) else {
-        return Err(format!("Не удалось открыть папку назначения: {}", plan.dest_parent));
+    let dest_now = match win::canonical(&plan.dest_parent) {
+        Some(value) => value,
+        // A folder that is still missing is compared by its resolved future name.
+        None => match resolve_future(Path::new(&plan.dest_parent)) {
+            Some(value) => value,
+            None => return Err(format!("Не удалось открыть папку назначения: {}", plan.dest_parent)),
+        },
     };
     if under_or_equal(&dest_now, &source_now) {
         return Err("Папка назначения находится внутри переносимой папки.".into());
@@ -2079,6 +2163,14 @@ pub fn execute(plan: &Plan, sink: Option<&dyn Sink>, faults: &Faults) -> Outcome
         return outcome;
     }
     let _ = win::delete_dir(&probe_link);
+
+    // The destination folder may not exist yet: it is created here, after the plan was approved and
+    // recorded, and never while the window is only showing a preview.
+    if let Err(error) = create_destination_dirs(&plan.dest_parent) {
+        fail(&mut outcome, &mut journal, "Не удалось создать папку назначения. Данные не тронуты.".into(),
+             error, "failed");
+        return outcome;
+    }
 
     // The staging folder is created by this run and never adopted: an existing object is a failure.
     if !win::create_dir_new(&plan.staging) {

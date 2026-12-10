@@ -1342,7 +1342,7 @@ dependencies = [
 
 [[package]]
 name = "linkerino"
-version = "2.3.12"
+version = "2.3.13"
 dependencies = [
  "eframe",
  "image",
