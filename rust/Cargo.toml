@@ -1,6 +1,6 @@
 [package]
 name = "linkerino"
-version = "2.3.11"
+version = "2.3.12"
 edition = "2021"
 description = "Move a folder to another disk and replace it with a directory symlink"
 license = "MIT"

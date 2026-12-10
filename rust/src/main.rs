@@ -976,6 +976,16 @@ impl eframe::App for App {
             if accept {
                 self.confirm = None;
                 self.start(plan);
+                // The close request is handled earlier in the frame, when the engine was still
+                // idle. If the same frame also confirmed the transfer, the window would close
+                // while the engine is already running: ask it to stop and wait for a safe point,
+                // exactly as a close during a transfer does.
+                if ctx.input(|input| input.viewport().close_requested()) {
+                    self.cancel.store(true, Ordering::Relaxed);
+                    self.status = "Останавливаю перенос… Окно закроется, когда это станет безопасно.".to_string();
+                    self.close_when_idle = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                }
             } else if close {
                 self.confirm = None;
             }

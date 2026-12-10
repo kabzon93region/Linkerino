@@ -1,13 +1,13 @@
 # Карта кода: Linkerino
 
-Обновлено: 2026-12-03 (версии 1.1 и 2.3.11). Источник истины — код; карта помогает навигации.
+Обновлено: 2026-12-03 (версии 1.1 и 2.3.12). Источник истины — код; карта помогает навигации.
 
 ## Версия 2.x на Rust
 
 | Файл | Ответственность |
 |---|---|
-| `rust/Cargo.toml` | Пакет `linkerino` 2.3.11: `[lib]` + бинарник `Linkerino`, `build.rs`, release-профиль `opt-level="z"`, LTO, `panic=abort`, strip; в `windows-sys` включён `Win32_Globalization` для `CompareStringOrdinal` |
-| `rust/build.rs` | Ресурсы Windows через `winres`: иконка из `assets/linkerino.ico`, `ProductName`, `FileDescription`, версия из `Cargo.toml` (2.3.11) |
+| `rust/Cargo.toml` | Пакет `linkerino` 2.3.12: `[lib]` + бинарник `Linkerino`, `build.rs`, release-профиль `opt-level="z"`, LTO, `panic=abort`, strip; в `windows-sys` включён `Win32_Globalization` для `CompareStringOrdinal` |
+| `rust/build.rs` | Ресурсы Windows через `winres`: иконка из `assets/linkerino.ico`, `ProductName`, `FileDescription`, версия из `Cargo.toml` (2.3.12) |
 | `rust/assets/` | `linkerino.ico` (16–256), `linkerino-256.png` для окна, `linkerino-1024.png` — исходник |
 | `.cargo/config.toml` | `+crt-static` для x86_64-pc-windows-msvc: CRT вкомпилирован, Visual C++ Redistributable не нужен |
 | `rust/src/lib.rs` | Точка сборки библиотеки: `pub mod engine; pub mod win;` |
@@ -42,7 +42,7 @@
 - `basic_move` требует удаления резерва после успеха; `flush_failure_keeps_the_backup` подтверждает ветку «запись не подтверждена»; `plan_is_revalidated_before_any_change` — что подменённая по тому же пути папка не трогается; `interrupted_transfer_keeps_a_journal`, `successful_transfer_leaves_no_journal` и `unreadable_and_kept_backup_journals_are_reported` — состояния журнала и его нечитаемость.
 - `scripts/smoke-rust.ps1`: CLI (`--help`, `--version`, `--plan`, `--transfer --json`, `--journals`, коды 2 для ошибок), перенос через `--transfer`, ссылка и данные на месте, окно создаётся и закрывается, три снимка окна сохраняются.
 - `scripts/bench-rust.ps1`: замер переноса на синтетическом дереве; проверяет код возврата, JSON ok, тип ссылки, отсутствие остатка, резерва и записей журнала, считает медиану (среднее двух средних при чётной выборке), имеет -SelfTest и удаляет только свой каталог с меткой. В 2.3.11 найдено, что раньше неудачный запуск давал успешную медиану.
-- Сборка release: `rust\target\release\Linkerino.exe`, 3 385 856 байт (≈3,2 МБ) локально; артефакт CI собирается в том же профиле и отличается на несколько килобайт, без импорта `VCRUNTIME140.dll` (статический CRT). Иконка и сведения о версии встроены в EXE, окно получает ту же иконку.
+- Сборка release: `rust\target\release\Linkerino.exe`, 3 385 344 байт (≈3,2 МБ) локально; артефакт CI собирается в том же профиле и отличается на несколько килобайт, без импорта `VCRUNTIME140.dll` (статический CRT). Иконка и сведения о версии встроены в EXE, окно получает ту же иконку.
 
 ### Не проверено на Rust
 
