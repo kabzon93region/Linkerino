@@ -1212,6 +1212,12 @@ fn json_bool(value: bool) -> &'static str {
     }
 }
 
+/// The one shape of a machine-readable refusal: a wrong command line and a refused plan print it
+/// the same way, so a script never has to guess which command produced which format.
+fn json_error(message: &str) -> String {
+    format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(message))
+}
+
 fn json_escape(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 8);
     for ch in value.chars() {
@@ -1423,7 +1429,7 @@ fn print_help_err() {
 /// Usage errors keep stdout machine-readable when `--json` was requested; the help goes to stderr.
 fn report_usage_error(args: &[String], message: &str) -> i32 {
     if args.iter().any(|arg| arg == "--json") {
-        cli_out(&format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(message)));
+        cli_out(&json_error(message));
     }
     cli_err(message);
     print_help_err();
@@ -1496,7 +1502,7 @@ fn plan_or_report(source: &str, dest: &str, flags: &CliFlags) -> Option<engine::
         return Some(plan);
     }
     if flags.json {
-        cli_out(&format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&plan.error)));
+        cli_out(&json_error(&plan.error));
     } else {
         cli_err(&plan.error);
     }

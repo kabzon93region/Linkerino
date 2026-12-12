@@ -344,10 +344,6 @@ impl Guard {
         copy_dacl_to_handle(source, self.handle)
     }
 
-    pub fn sync(&self) -> bool {
-        unsafe { FlushFileBuffers(self.handle) != 0 }
-    }
-
     /// Marks this exact object for deletion. POSIX semantics remove the name immediately and ignore
     /// a read-only attribute; older systems fall back to delete-on-close.
     pub fn remove(&mut self) -> Result<(), u32> {
@@ -433,11 +429,16 @@ pub fn hard_link(existing: &str, new_name: &str) -> bool {
     unsafe { CreateHardLinkW(to.as_ptr(), from.as_ptr(), std::ptr::null()) != 0 }
 }
 
+/// From this length on an absolute target is passed with the `\\?\` prefix: the plain Win32 form of
+/// a longer name may be rejected or shortened by the system, while the prefixed form is exact.
+const LONG_TARGET_THRESHOLD: usize = 248;
+
 pub fn symlink(link: &str, target: &str, directory: bool) -> Result<(), u32> {
     use windows_sys::Win32::Storage::FileSystem::{SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE,
                                                   SYMBOLIC_LINK_FLAG_DIRECTORY};
     let link_name = api(link);
-    let target_name = if target.len() >= 248 && (target.starts_with("\\\\") || target.as_bytes().get(1) == Some(&b':'))
+    let target_name = if target.len() >= LONG_TARGET_THRESHOLD
+        && (target.starts_with("\\\\") || target.as_bytes().get(1) == Some(&b':'))
     {
         api(target)
     } else {

@@ -1337,7 +1337,8 @@ fn ambiguous_relative_link_is_refused() {
 }
 
 #[test]
-fn hard_link_outside_the_folder_is_reported() {    let root = temp_root();
+fn hard_link_outside_the_folder_is_reported() {
+    let root = temp_root();
     require_symlinks(&root);
     let source = root.join("Data");
     let inside = source.join("inside.txt");

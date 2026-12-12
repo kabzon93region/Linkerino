@@ -19,9 +19,6 @@ pub enum Phase {
     Publish,
     Link,
     Cleanup,
-    Done,
-    Failed,
-    Cancelled,
 }
 
 impl Phase {
@@ -34,9 +31,6 @@ impl Phase {
             Phase::Publish => "Публикация копии",
             Phase::Link => "Создание ссылки",
             Phase::Cleanup => "Удаление старого экземпляра",
-            Phase::Done => "Готово",
-            Phase::Failed => "Ошибка",
-            Phase::Cancelled => "Отменено",
         }
     }
 }
@@ -174,6 +168,9 @@ const ATTR_MASK_NTFS: u32 = ATTR_MASK_FAT | 0x2000 | 0x100; // NOT_CONTENT_INDEX
 /// The one wording of a user cancellation: it reaches the window, the console and the journal, and
 /// those three must not drift apart.
 const CANCELLED: &str = "Отменено пользователем";
+
+/// The objects this run created itself: only they may be removed again.
+type CreatedObjects = std::collections::HashSet<win::ObjectId>;
 
 fn guid() -> String {
     // Simple unique value without extra dependencies.
@@ -1045,7 +1042,7 @@ fn copy_file(
     entry: &mut Entry,
     ctx: &mut Ctx,
     caps: &Caps,
-    created: &mut std::collections::HashSet<win::ObjectId>,
+    created: &mut CreatedObjects,
     faults: &Faults,
 ) -> Result<(), String> {
     let file = File::open(source).map_err(|e| format!("Не удалось открыть {}: {}", source, e))?;
@@ -1114,7 +1111,7 @@ fn copy_file(
 fn copy_reparse(
     target: &str,
     link: &ReparseLink,
-    created: &mut std::collections::HashSet<win::ObjectId>,
+    created: &mut CreatedObjects,
 ) -> Result<(), String> {
     if link.tag == win::IO_REPARSE_TAG_SYMLINK {
         win::symlink(target, &link.link_text, link.is_dir)
@@ -1155,7 +1152,7 @@ fn copy_tree(
     ctx: &mut Ctx,
     faults: &Faults,
     caps: &Caps,
-    created: &mut std::collections::HashSet<win::ObjectId>,
+    created: &mut CreatedObjects,
 ) -> Result<(), String> {
     for index in 0..entries.len() {
         if ctx.cancel_requested() {
@@ -1773,7 +1770,7 @@ fn cleanup_staging(
     outcome: &mut Outcome,
     plan: &Plan,
     staging_id: win::ObjectId,
-    created: &std::collections::HashSet<win::ObjectId>,
+    created: &CreatedObjects,
 ) {
     if !remove_tree(&plan.staging, staging_id, created) {
         outcome.leftover = plan.staging.clone();
@@ -1782,14 +1779,14 @@ fn cleanup_staging(
 
 /// Guards the temporary folder: cleanup only removes objects that this operation created, and the
 /// whole traversal is done through held handles, so nothing can be renamed or replaced under it.
-fn remove_tree(path: &str, expected: win::ObjectId, created: &std::collections::HashSet<win::ObjectId>) -> bool {
+fn remove_tree(path: &str, expected: win::ObjectId, created: &CreatedObjects) -> bool {
     remove_tree_held(path, Some(expected), created)
 }
 
 fn remove_tree_held(
     path: &str,
     expected: Option<win::ObjectId>,
-    created: &std::collections::HashSet<win::ObjectId>,
+    created: &CreatedObjects,
 ) -> bool {
     // The handle is opened without FILE_SHARE_DELETE: while it is held, this directory cannot be
     // renamed or replaced, so the names below it keep pointing inside the tree we are cleaning.
@@ -2116,7 +2113,7 @@ fn fail_before_publish(
     journal: &mut Journal,
     plan: &Plan,
     staging_id: win::ObjectId,
-    created: &std::collections::HashSet<win::ObjectId>,
+    created: &CreatedObjects,
     message: &str,
     error: String,
 ) {
@@ -2134,7 +2131,7 @@ fn stop_before_publish(
     journal: &mut Journal,
     plan: &Plan,
     staging_id: win::ObjectId,
-    created: &std::collections::HashSet<win::ObjectId>,
+    created: &CreatedObjects,
     cancelled: bool,
     cancelled_message: &str,
     message: &str,
@@ -2184,7 +2181,6 @@ pub fn execute(plan: &Plan, sink: Option<&dyn Sink>, faults: &Faults) -> Outcome
         return outcome;
     }
 
-    let fail = fail_transfer;
 
     // Preflight: can we create a directory symlink next to the source?
     ctx.phase = Phase::Validate;
@@ -2192,7 +2188,7 @@ pub fn execute(plan: &Plan, sink: Option<&dyn Sink>, faults: &Faults) -> Outcome
     ctx.report(true);
     let probe_link = win::join(&plan.source_parent, &format!(".linkerino-probe-{}", guid()));
     if let Err(code) = win::symlink(&probe_link, &plan.dest_final, true) {
-        fail(&mut outcome, &mut journal, "Не удалось проверить возможность создать ссылку. Перенос не начат, данные не тронуты.".into(),
+        fail_transfer(&mut outcome, &mut journal, "Не удалось проверить возможность создать ссылку. Перенос не начат, данные не тронуты.".into(),
              win::error_text(code), "failed");
         outcome.needs_elevation = code == 1314;
         return outcome;
@@ -2202,14 +2198,14 @@ pub fn execute(plan: &Plan, sink: Option<&dyn Sink>, faults: &Faults) -> Outcome
     // The destination folder may not exist yet: it is created here, after the plan was approved and
     // recorded, and never while the window is only showing a preview.
     if let Err(error) = create_destination_dirs(&plan.dest_parent) {
-        fail(&mut outcome, &mut journal, "Не удалось создать папку назначения. Данные не тронуты.".into(),
+        fail_transfer(&mut outcome, &mut journal, "Не удалось создать папку назначения. Данные не тронуты.".into(),
              error, "failed");
         return outcome;
     }
 
     // The staging folder is created by this run and never adopted: an existing object is a failure.
     if !win::create_dir_new(&plan.staging) {
-        fail(&mut outcome, &mut journal, "Не удалось создать временную папку. Данные не тронуты.".into(),
+        fail_transfer(&mut outcome, &mut journal, "Не удалось создать временную папку. Данные не тронуты.".into(),
              format!("{}: {}", plan.staging, win::error_text(win::last_error())), "failed");
         return outcome;
     }
@@ -2220,11 +2216,11 @@ pub fn execute(plan: &Plan, sink: Option<&dyn Sink>, faults: &Faults) -> Outcome
         if !win::delete_dir(&plan.staging) {
             outcome.leftover = plan.staging.clone();
         }
-        fail(&mut outcome, &mut journal, "Не удалось подтвердить временную папку. Данные не тронуты.".into(),
+        fail_transfer(&mut outcome, &mut journal, "Не удалось подтвердить временную папку. Данные не тронуты.".into(),
              plan.staging.clone(), "failed");
         return outcome;
     };
-    let mut created: std::collections::HashSet<win::ObjectId> = std::collections::HashSet::new();
+    let mut created: CreatedObjects = CreatedObjects::new();
     created.insert(staging_id);
     // The temporary tree gets the rights of the original root immediately, so the names being
     // copied are never exposed through a wider inherited DACL.
@@ -2457,13 +2453,13 @@ pub fn execute(plan: &Plan, sink: Option<&dyn Sink>, faults: &Faults) -> Outcome
     ctx.report(true);
     if !win::move_path_through(&plan.staging, &plan.dest_final, false) {
         outcome.leftover = plan.staging.clone();
-        fail(&mut outcome, &mut journal, "Не удалось опубликовать копию. Оригинал не изменён, копия сохранена.".into(),
+        fail_transfer(&mut outcome, &mut journal, "Не удалось опубликовать копию. Оригинал не изменён, копия сохранена.".into(),
              win::error_text(win::last_error()), "failed");
         return outcome;
     }
     let Some(dest_info) = win::file_info(&plan.dest_final, false) else {
         outcome.leftover = plan.dest_final.clone();
-        fail(&mut outcome, &mut journal, "Копия опубликована, но проверить её не удалось. Оригинал не изменён.".into(),
+        fail_transfer(&mut outcome, &mut journal, "Копия опубликована, но проверить её не удалось. Оригинал не изменён.".into(),
              String::new(), "published");
         return outcome;
     };
@@ -2473,7 +2469,7 @@ pub fn execute(plan: &Plan, sink: Option<&dyn Sink>, faults: &Faults) -> Outcome
     if let Err(error) = journal.save("published", "") {
         // The destination exists but cannot be described in the journal: stop before the rename.
         outcome.leftover = plan.dest_final.clone();
-        fail(&mut outcome, &mut journal, "Копия опубликована, но журнал восстановления не записан. Исходная папка не изменена.".into(),
+        fail_transfer(&mut outcome, &mut journal, "Копия опубликована, но журнал восстановления не записан. Исходная папка не изменена.".into(),
              error, "published");
         return outcome;
     }
@@ -2486,7 +2482,7 @@ pub fn execute(plan: &Plan, sink: Option<&dyn Sink>, faults: &Faults) -> Outcome
     ctx.report(true);
     if !win::move_path_through(&plan.source, &plan.backup, false) {
         outcome.leftover = plan.dest_final.clone();
-        fail(&mut outcome, &mut journal, "Копия готова, но переименовать оригинал не удалось. Исходная папка не изменена.".into(),
+        fail_transfer(&mut outcome, &mut journal, "Копия готова, но переименовать оригинал не удалось. Исходная папка не изменена.".into(),
              win::error_text(win::last_error()), "published");
         return outcome;
     }
@@ -2494,7 +2490,7 @@ pub fn execute(plan: &Plan, sink: Option<&dyn Sink>, faults: &Faults) -> Outcome
         // Without a record of the backup the situation cannot be explained later: undo the rename.
         let restored = win::move_path(&plan.backup, &plan.source, false);
         outcome.leftover = if restored { plan.dest_final.clone() } else { plan.backup.clone() };
-        fail(&mut outcome, &mut journal,
+        fail_transfer(&mut outcome, &mut journal,
              if restored {
                  "Журнал восстановления недоступен, поэтому перенос остановлен. Исходная папка на месте.".into()
              } else {
@@ -2506,7 +2502,7 @@ pub fn execute(plan: &Plan, sink: Option<&dyn Sink>, faults: &Faults) -> Outcome
     if let Err(error) = journal.save("linking", "") {
         let restored = win::move_path_through(&plan.backup, &plan.source, false);
         outcome.leftover = if restored { plan.dest_final.clone() } else { plan.backup.clone() };
-        fail(&mut outcome, &mut journal,
+        fail_transfer(&mut outcome, &mut journal,
              if restored {
                  "Журнал восстановления недоступен, поэтому ссылка не создавалась. Исходная папка на месте.".into()
              } else {
@@ -2525,14 +2521,14 @@ pub fn execute(plan: &Plan, sink: Option<&dyn Sink>, faults: &Faults) -> Outcome
         let (message, leftover) = undo_link(plan, dest_id, true);
         let state = if leftover == plan.backup { "relink-failed-leftover" } else { "relink-failed" };
         outcome.leftover = leftover;
-        fail(&mut outcome, &mut journal, message, detail, state);
+        fail_transfer(&mut outcome, &mut journal, message, detail, state);
         return outcome;
     }
     if !link_still_valid(&plan.source, &plan.dest_final, dest_id) {
         let (message, leftover) = undo_link(plan, dest_id, false);
         let state = if leftover == plan.backup { "relink-failed-leftover" } else { "relink-failed" };
         outcome.leftover = leftover;
-        fail(&mut outcome, &mut journal, message, String::new(), state);
+        fail_transfer(&mut outcome, &mut journal, message, String::new(), state);
         return outcome;
     }
     if let Err(error) = journal.save("linked", "") {
@@ -2553,7 +2549,7 @@ pub fn execute(plan: &Plan, sink: Option<&dyn Sink>, faults: &Faults) -> Outcome
     ctx.report(true);
     if !link_still_valid(&plan.source, &plan.dest_final, dest_id) {
         outcome.leftover = plan.backup.clone();
-        fail(&mut outcome, &mut journal, "Ссылка на старом месте недоступна, старый экземпляр не удалён. Данные сохранены.".into(),
+        fail_transfer(&mut outcome, &mut journal, "Ссылка на старом месте недоступна, старый экземпляр не удалён. Данные сохранены.".into(),
              String::new(), "link-lost");
         return outcome;
     }
