@@ -347,45 +347,72 @@ fn existing_ancestor(path: &str) -> Option<String> {
     None
 }
 
-/// The absolute destination folder, whether it exists or not: the deepest existing ancestor is
-/// canonicalised and the missing tail is kept as typed. The tail is refused when a file stands in
-/// the way, because that would fail only after the copy had already started.
-fn destination_future(text: &str) -> Result<String, String> {
-    let resolved = resolve_future(Path::new(text))
-        .ok_or_else(|| format!("Не удалось открыть папку назначения: {}. Проверьте букву диска и путь.", text))?;
-    let ancestor = existing_ancestor(&resolved)
-        .ok_or_else(|| format!("Не удалось найти существующую папку на пути назначения: {}", text))?;
-    let tail = resolved.strip_prefix(&ancestor).unwrap_or("").trim_start_matches('\\');
-    let mut current = ancestor;
-    for part in tail.split('\\').filter(|part| !part.is_empty()) {
-        current = win::join(&current, part);
-        if win::path_exists(&current) && !win::is_dir(&current) {
-            return Err(format!("На пути к папке назначения стоит файл: {}", current));
-        }
-    }
-    Ok(resolved)
+/// Why the levels of a destination could not be listed.
+enum MissingLevelError {
+    /// No folder exists on the way at all: the drive itself is missing.
+    NoAncestor,
+    /// An existing object that is not a folder stands on the way.
+    Blocked(String),
 }
 
-/// Creates only the missing levels of the destination folder, from the deepest existing one down.
-/// The folder is the place the person chose, so it stays on disk even if the transfer stops later.
-fn create_destination_dirs(dest_parent: &str) -> Result<(), String> {
-    if win::is_dir(dest_parent) {
-        return Ok(());
-    }
-    let ancestor = existing_ancestor(dest_parent)
-        .ok_or_else(|| format!("Не удалось найти существующую папку на пути {}", dest_parent))?;
+/// The levels below the deepest existing folder on the way to `dest_parent`, from that folder down.
+/// One walk defines the rule "a level is either a folder or it is missing, and an existing file
+/// stops the path": the preview asks whether it can pass, the transfer then creates exactly these
+/// levels.
+fn missing_levels(dest_parent: &str) -> Result<Vec<String>, MissingLevelError> {
+    let ancestor = existing_ancestor(dest_parent).ok_or(MissingLevelError::NoAncestor)?;
     let tail = dest_parent.strip_prefix(&ancestor).unwrap_or("").trim_start_matches('\\');
     let mut current = ancestor;
+    let mut missing = Vec::new();
     for part in tail.split('\\').filter(|part| !part.is_empty()) {
         current = win::join(&current, part);
         if win::is_dir(&current) {
             continue;
         }
         if win::path_exists(&current) {
-            return Err(format!("На пути назначения стоит файл: {}", current));
+            return Err(MissingLevelError::Blocked(current));
         }
-        if !win::create_dir(&current) {
-            return Err(format!("Не удалось создать папку {}: {}", current, win::error_text(win::last_error())));
+        missing.push(current.clone());
+    }
+    Ok(missing)
+}
+
+/// The absolute destination folder, whether it exists or not: the deepest existing ancestor is
+/// canonicalised and the missing tail is kept as typed. The tail is refused when a file stands in
+/// the way, because that would fail only after the copy had already started.
+fn destination_future(text: &str) -> Result<String, String> {
+    let resolved = resolve_future(Path::new(text))
+        .ok_or_else(|| format!("Не удалось открыть папку назначения: {}. Проверьте букву диска и путь.", text))?;
+    match missing_levels(&resolved) {
+        Ok(_) => Ok(resolved),
+        Err(MissingLevelError::Blocked(path)) => {
+            Err(format!("На пути к папке назначения стоит файл: {}", path))
+        }
+        Err(MissingLevelError::NoAncestor) => {
+            Err(format!("Не удалось найти существующую папку на пути назначения: {}", text))
+        }
+    }
+}
+
+/// Creates only the missing levels of the destination folder, from the deepest existing one down.
+/// The folder is the place the person chose, so it stays on disk even if the transfer stops later.
+fn create_destination_dirs(dest_parent: &str) -> Result<(), String> {
+    let missing = match missing_levels(dest_parent) {
+        Ok(value) => value,
+        Err(MissingLevelError::Blocked(path)) => {
+            return Err(format!("На пути назначения стоит файл: {}", path));
+        }
+        Err(MissingLevelError::NoAncestor) => {
+            return Err(format!("Не удалось найти существующую папку на пути {}", dest_parent));
+        }
+    };
+    for level in missing {
+        if !win::create_dir(&level) {
+            // Another process may have created the same level first: an existing folder is fine.
+            if win::is_dir(&level) {
+                continue;
+            }
+            return Err(format!("Не удалось создать папку {}: {}", level, win::error_text(win::last_error())));
         }
     }
     Ok(())
@@ -632,26 +659,46 @@ fn stream_path(base: &str, name: &str) -> String {
     format!("{}:{}:$DATA", base, name)
 }
 
-fn copy_stream(source: &str, target: &str, ctx: &mut Ctx) -> std::io::Result<String> {
-    let mut input = File::open(source)?;
-    let mut output = OpenOptions::new().write(true).create_new(true).open(target)?;
+/// Why a byte copy stopped before its end. The callers keep their own wording: a file names the
+/// source in a read failure and the target in a write failure, a stream reports one line for both.
+enum CopyStop {
+    Read(std::io::Error),
+    Write(std::io::Error),
+    Cancelled,
+}
+
+/// Copies bytes from one reader into one writer, hashing exactly what it writes and reporting
+/// progress. One loop keeps the block size, the hash, the counter and the cancellation point the
+/// same for a file and for its named streams: two copies of that rule could drift apart and make
+/// the hash of a copy disagree with the data next to it.
+fn copy_bytes(input: &mut impl Read, output: &mut File, ctx: &mut Ctx) -> Result<String, CopyStop> {
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 1 << 20];
     loop {
-        let read = input.read(&mut buffer)?;
+        let read = input.read(&mut buffer).map_err(CopyStop::Read)?;
         if read == 0 {
             break;
         }
-        output.write_all(&buffer[..read])?;
+        output.write_all(&buffer[..read]).map_err(CopyStop::Write)?;
         hasher.update(&buffer[..read]);
         ctx.add_bytes(read as u64);
         ctx.report(false);
         if ctx.cancel_requested() {
-            return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled"));
+            return Err(CopyStop::Cancelled);
         }
     }
-    output.sync_all()?;
     Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn copy_stream(source: &str, target: &str, ctx: &mut Ctx) -> std::io::Result<String> {
+    let mut input = File::open(source)?;
+    let mut output = OpenOptions::new().write(true).create_new(true).open(target)?;
+    let hash = copy_bytes(&mut input, &mut output, ctx).map_err(|stop| match stop {
+        CopyStop::Read(error) | CopyStop::Write(error) => error,
+        CopyStop::Cancelled => std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled"),
+    })?;
+    output.sync_all()?;
+    Ok(hash)
 }
 
 /// Lists the named streams of one object. The order is whatever the system returns; every caller
@@ -1003,27 +1050,17 @@ fn copy_file(
     if faults.copy_failure_after_create {
         return Err("Тестовый сбой после создания файла".into());
     }
-    let mut hasher = Sha256::new();
     let mut reader = std::io::BufReader::new(file);
-    let mut buffer = vec![0u8; 1 << 20];
     {
         let mut output = guard.as_file();
-        loop {
-            let read = reader.read(&mut buffer).map_err(|e| format!("Ошибка чтения {}: {}", source, e))?;
-            if read == 0 {
-                break;
-            }
-            output.write_all(&buffer[..read]).map_err(|e| format!("Ошибка записи {}: {}", target, e))?;
-            hasher.update(&buffer[..read]);
-            ctx.add_bytes(read as u64);
-            ctx.report(false);
-            if ctx.cancel_requested() {
-                return Err("Отменено пользователем".into());
-            }
-        }
+        let hash = copy_bytes(&mut reader, &mut output, ctx).map_err(|stop| match stop {
+            CopyStop::Cancelled => "Отменено пользователем".to_string(),
+            CopyStop::Read(error) => format!("Ошибка чтения {}: {}", source, error),
+            CopyStop::Write(error) => format!("Ошибка записи {}: {}", target, error),
+        })?;
         output.sync_all().map_err(|e| format!("Не удалось сбросить данные {}: {}", target, e))?;
+        entry.hash = Some(hash);
     }
-    entry.hash = Some(format!("{:x}", hasher.finalize()));
     // Rights and dates are applied through the same exclusive handle, before it is closed. Only a
     // file that really carries named streams has to wait for its read-only attribute: the system
     // refuses to create a stream on such a file, so a downloaded or extracted file that carries both

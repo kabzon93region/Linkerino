@@ -735,8 +735,9 @@ impl App {
     }
 }
 
-impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+impl App {
+    /// Reads the message channels and asks for repaints while an answer is pending.
+    fn poll_background(&mut self, ctx: &egui::Context) {
         self.pump();
         self.start_preview_if_due();
         self.pump_preview();
@@ -753,6 +754,10 @@ impl eframe::App for App {
         if self.running {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
+    }
+
+    /// Keeps the window open until a running transfer reaches a safe point.
+    fn handle_close(&mut self, ctx: &egui::Context) {
         // A running transfer must not be killed by closing the window: the click asks it to stop
         // and the window closes as soon as the engine is back at a safe point.
         if ctx.input(|input| input.viewport().close_requested()) && self.running {
@@ -764,6 +769,10 @@ impl eframe::App for App {
         if self.close_when_idle && !self.running {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
+    }
+
+    /// Draws the window once for a screenshot and saves it, then closes the window.
+    fn capture_screenshot(&mut self, ctx: &egui::Context) {
         if self.screenshot.is_some() {
             self.frames += 1;
             if self.frames == 3 && !self.screenshot_requested {
@@ -785,154 +794,158 @@ impl eframe::App for App {
                 ctx.request_repaint();
             }
         }
+    }
 
-        egui::CentralPanel::default().frame(egui::Frame::none().fill(self.palette.background)).show(ctx, |ui| {
-            ui.add_space(9.0);
-            ui.horizontal(|ui| {
-                ui.add_space(14.0);
-                ui.label(egui::RichText::new("Linkerino").size(20.0).strong().color(self.palette.text));
-                ui.add_space(6.0);
-                self.theme_switch(ui, ctx);
-                ui.add_space(10.0);
-                ui.label(
-                    egui::RichText::new("Перенести папку и оставить на старом месте ссылку")
-                        .size(11.0)
-                        .color(self.palette.muted),
-                );
-            });
-            ui.add_space(8.0);
-
-            egui::Frame::none().inner_margin(egui::Margin::symmetric(14.0, 0.0)).show(ui, |ui| {
-                let has_leftover = self.result.as_ref().map(|r| !r.leftover.is_empty()).unwrap_or(false);
-                let footer_height = 40.0;
-                let leftover_height = if has_leftover { 18.0 } else { 0.0 };
-                let scroll_height = (ui.available_height() - footer_height - leftover_height).max(120.0);
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .max_height(scroll_height)
-                    .show(ui, |ui| {
-                        let mut picked_error = None;
-                        let mut changed = App::card(
-                            ui,
-                            &self.palette,
-                            "ОТКУДА",
-                            &mut self.source,
-                            true,
-                            self.source_start.clone(),
-                            &mut picked_error,
-                        );
-                        ui.add_space(4.0);
-                        changed |= App::card(
-                            ui,
-                            &self.palette,
-                            "КУДА",
-                            &mut self.dest,
-                            true,
-                            self.dest_start.clone(),
-                            &mut picked_error,
-                        );
-                        if let Some(error) = picked_error {
-                            self.preview_error = error;
-                            self.preview.clear();
-                        }
-                        if changed {
-                            self.refresh_preview();
-                        }
-
-                        ui.add_space(7.0);
-                        if !self.preview.is_empty() {
-                            egui::Frame::none()
-                                .fill(self.palette.preview)
-                                .rounding(egui::Rounding::same(7.0))
-                                .inner_margin(egui::Margin::symmetric(9.0, 4.0))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.horizontal(|ui| {
-                                        ui.label(egui::RichText::new("Станет").size(10.5).color(self.palette.muted));
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(&self.preview)
-                                                    .monospace()
-                                                    .size(11.5)
-                                                    .color(self.palette.accent),
-                                            )
-                                            .truncate(),
-                                        );
-                                    });
-                                });
-                        } else if !self.preview_error.is_empty() {
-                            ui.add(
-                                egui::Label::new(egui::RichText::new(&self.preview_error).size(11.0).color(self.palette.danger))
-                                    .wrap(),
-                            );
-                        } else {
-                            ui.label(egui::RichText::new("Выберите обе папки").size(11.0).color(self.palette.muted));
-                        }
-
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            let percent_width = 54.0;
-                            ui.visuals_mut().extreme_bg_color = self.palette.track;
-                            let bar = egui::ProgressBar::new(self.percent)
-                                .desired_width((ui.available_width() - percent_width).max(80.0))
-                                .desired_height(5.0)
-                                .fill(self.palette.accent)
-                                .rounding(egui::Rounding::same(3.0));
-                            ui.add(bar);
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.add_space(12.0);
-                                let percent = (self.percent * 100.0).round() as i32;
-                                ui.label(egui::RichText::new(format!("{}%", percent)).size(10.5).color(self.palette.muted));
-                            });
-                        });
-                        ui.add_space(4.0);
-                        if self.result.is_none() {
-                            ui.add(
-                                egui::Label::new(egui::RichText::new(&self.status).size(11.5).color(self.palette.muted)).wrap(),
-                            );
-                        }
-
-                        if let Some(result) = &self.result {
-                            ui.add_space(6.0);
-                            let color = if result.ok { self.palette.muted } else { self.palette.danger };
-                            ui.add(
-                                egui::Label::new(egui::RichText::new(&result.message).size(11.0).color(color))
-                                    .wrap(),
-                            );
-                            if !result.notes.is_empty() {
-                                ui.add(
-                                    egui::Label::new(egui::RichText::new(&result.notes).size(10.5).color(color))
-                                        .wrap(),
-                                );
-                            }
-                            if !result.detail.is_empty() && !result.ok {
-                                ui.add(
-                                    egui::Label::new(egui::RichText::new(&result.detail).size(10.5).color(self.palette.muted))
-                                        .wrap(),
-                                );
-                            }
-                            if self.scroll_to_result {
-                                ui.scroll_to_rect(ui.min_rect(), Some(egui::Align::BOTTOM));
-                                self.scroll_to_result = false;
-                            }
-                        }
-                        ui.add_space(4.0);
-                    });
-                if has_leftover {
-                    let path = self.result.as_ref().map(|r| r.leftover.clone()).unwrap_or_default();
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(format!("Остаток сохранён: {}", shorten_path(&path, 70)))
-                                .size(10.5)
-                                .color(self.palette.muted),
-                        )
-                        .truncate(),
-                    );
-                }
-                self.footer(ui);
-            });
+    /// The page itself: header, cards, the future path, the progress bar and the footer.
+    fn draw_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.add_space(9.0);
+        ui.horizontal(|ui| {
+            ui.add_space(14.0);
+            ui.label(egui::RichText::new("Linkerino").size(20.0).strong().color(self.palette.text));
+            ui.add_space(6.0);
+            self.theme_switch(ui, ctx);
+            ui.add_space(10.0);
+            ui.label(
+                egui::RichText::new("Перенести папку и оставить на старом месте ссылку")
+                    .size(11.0)
+                    .color(self.palette.muted),
+            );
         });
+        ui.add_space(8.0);
 
+        egui::Frame::none().inner_margin(egui::Margin::symmetric(14.0, 0.0)).show(ui, |ui| {
+            let has_leftover = self.result.as_ref().map(|r| !r.leftover.is_empty()).unwrap_or(false);
+            let footer_height = 40.0;
+            let leftover_height = if has_leftover { 18.0 } else { 0.0 };
+            let scroll_height = (ui.available_height() - footer_height - leftover_height).max(120.0);
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .max_height(scroll_height)
+                .show(ui, |ui| {
+                    let mut picked_error = None;
+                    let mut changed = App::card(
+                        ui,
+                        &self.palette,
+                        "ОТКУДА",
+                        &mut self.source,
+                        true,
+                        self.source_start.clone(),
+                        &mut picked_error,
+                    );
+                    ui.add_space(4.0);
+                    changed |= App::card(
+                        ui,
+                        &self.palette,
+                        "КУДА",
+                        &mut self.dest,
+                        true,
+                        self.dest_start.clone(),
+                        &mut picked_error,
+                    );
+                    if let Some(error) = picked_error {
+                        self.preview_error = error;
+                        self.preview.clear();
+                    }
+                    if changed {
+                        self.refresh_preview();
+                    }
+
+                    ui.add_space(7.0);
+                    if !self.preview.is_empty() {
+                        egui::Frame::none()
+                            .fill(self.palette.preview)
+                            .rounding(egui::Rounding::same(7.0))
+                            .inner_margin(egui::Margin::symmetric(9.0, 4.0))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new("Станет").size(10.5).color(self.palette.muted));
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&self.preview)
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(self.palette.accent),
+                                        )
+                                        .truncate(),
+                                    );
+                                });
+                            });
+                    } else if !self.preview_error.is_empty() {
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(&self.preview_error).size(11.0).color(self.palette.danger))
+                                .wrap(),
+                        );
+                    } else {
+                        ui.label(egui::RichText::new("Выберите обе папки").size(11.0).color(self.palette.muted));
+                    }
+
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        let percent_width = 54.0;
+                        ui.visuals_mut().extreme_bg_color = self.palette.track;
+                        let bar = egui::ProgressBar::new(self.percent)
+                            .desired_width((ui.available_width() - percent_width).max(80.0))
+                            .desired_height(5.0)
+                            .fill(self.palette.accent)
+                            .rounding(egui::Rounding::same(3.0));
+                        ui.add(bar);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.add_space(12.0);
+                            let percent = (self.percent * 100.0).round() as i32;
+                            ui.label(egui::RichText::new(format!("{}%", percent)).size(10.5).color(self.palette.muted));
+                        });
+                    });
+                    ui.add_space(4.0);
+                    if self.result.is_none() {
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(&self.status).size(11.5).color(self.palette.muted)).wrap(),
+                        );
+                    }
+
+                    if let Some(result) = &self.result {
+                        ui.add_space(6.0);
+                        let color = if result.ok { self.palette.muted } else { self.palette.danger };
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(&result.message).size(11.0).color(color))
+                                .wrap(),
+                        );
+                        if !result.notes.is_empty() {
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(&result.notes).size(10.5).color(color))
+                                    .wrap(),
+                            );
+                        }
+                        if !result.detail.is_empty() && !result.ok {
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(&result.detail).size(10.5).color(self.palette.muted))
+                                    .wrap(),
+                            );
+                        }
+                        if self.scroll_to_result {
+                            ui.scroll_to_rect(ui.min_rect(), Some(egui::Align::BOTTOM));
+                            self.scroll_to_result = false;
+                        }
+                    }
+                    ui.add_space(4.0);
+                });
+            if has_leftover {
+                let path = self.result.as_ref().map(|r| r.leftover.clone()).unwrap_or_default();
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!("Остаток сохранён: {}", shorten_path(&path, 70)))
+                            .size(10.5)
+                            .color(self.palette.muted),
+                    )
+                    .truncate(),
+                );
+            }
+            self.footer(ui);
+        });
+    }
+
+    /// The confirmation window with the two paths and the two buttons.
+    fn draw_confirm_window(&mut self, ctx: &egui::Context) {
         if let Some(plan) = self.confirm.clone() {
             let mut close = false;
             let mut accept = false;
@@ -990,7 +1003,10 @@ impl eframe::App for App {
                 self.confirm = None;
             }
         }
+    }
 
+    /// The list of records that need attention.
+    fn draw_journals_window(&mut self, ctx: &egui::Context) {
         if !self.journals.is_empty() {
             let mut close = ctx.input(|input| input.key_pressed(egui::Key::Escape));
             let count = self.journals.len();
@@ -1055,6 +1071,18 @@ impl eframe::App for App {
     }
 }
 
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_background(ctx);
+        self.handle_close(ctx);
+        self.capture_screenshot(ctx);
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(self.palette.background))
+            .show(ctx, |ui| self.draw_page(ui, ctx));
+        self.draw_confirm_window(ctx);
+        self.draw_journals_window(ctx);
+    }
+}
 const EXIT_OK: i32 = 0;
 const EXIT_FAILED: i32 = 1;
 const EXIT_USAGE: i32 = 2;
