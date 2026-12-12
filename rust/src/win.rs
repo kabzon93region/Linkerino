@@ -490,7 +490,6 @@ pub fn streams(path: &str) -> Result<Vec<StreamInfo>, u32> {
     // documented start of the name bytes.
     const STREAM_NAME_OFFSET: usize = 24;
     loop {
-        const INVALID_DATA: u32 = 0x0000000D;
         let header = match buffer.get(offset..offset + STREAM_NAME_OFFSET) {
             Some(value) => value,
             None => {
@@ -546,8 +545,10 @@ pub fn streams(path: &str) -> Result<Vec<StreamInfo>, u32> {
     Ok(result)
 }
 
-const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000000C;
-const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA0000003;
+/// ERROR_INVALID_DATA: a malformed buffer or an unusable name is refused, never guessed.
+pub const INVALID_DATA: u32 = 0x0000000D;
+pub const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000000C;
+pub const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA0000003;
 const FSCTL_GET_REPARSE_POINT: u32 = 0x000900A8;
 const FSCTL_SET_REPARSE_POINT: u32 = 0x000900A4;
 
@@ -559,8 +560,6 @@ pub struct Reparse {
 }
 
 fn read_unicode(raw: &[u8], base: usize, offset: usize, length: usize) -> Result<String, u32> {
-    // 0x0D: ERROR_INVALID_DATA - a malformed reparse buffer must never be read past its end.
-    const INVALID_DATA: u32 = 0x0000000D;
     if length % 2 != 0 {
         return Err(INVALID_DATA);
     }
@@ -591,7 +590,6 @@ fn reparse_of_handle(handle: HANDLE) -> Result<Reparse, u32> {
 }
 
 fn parse_reparse(buffer: &[u8]) -> Result<Reparse, u32> {
-    const INVALID_DATA: u32 = 0x0000000D;
     if buffer.len() < 8 {
         return Err(INVALID_DATA);
     }

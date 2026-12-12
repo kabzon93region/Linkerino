@@ -1362,14 +1362,10 @@ fn write_line(std_id: u32, line: &str) {
     use windows_sys::Win32::System::Console::{
         GetConsoleMode, GetStdHandle, WriteConsoleW, STD_OUTPUT_HANDLE,
     };
-    const INVALID_HANDLE: isize = -1;
     unsafe {
         let handle = GetStdHandle(std_id);
         let mut mode: u32 = 0;
-        if !handle.is_null()
-            && handle as isize != INVALID_HANDLE
-            && GetConsoleMode(handle, &mut mode) != 0
-        {
+        if handle_is_valid(handle) && GetConsoleMode(handle, &mut mode) != 0 {
             let mut units: Vec<u16> = line.encode_utf16().collect();
             units.push(b'\r' as u16);
             units.push(b'\n' as u16);

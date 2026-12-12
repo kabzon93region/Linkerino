@@ -171,6 +171,10 @@ const ATTR_MASK_FAT: u32 = win::FILE_ATTRIBUTE_HIDDEN | win::FILE_ATTRIBUTE_SYST
     | win::FILE_ATTRIBUTE_ARCHIVE;
 const ATTR_MASK_NTFS: u32 = ATTR_MASK_FAT | 0x2000 | 0x100; // NOT_CONTENT_INDEXED | TEMPORARY
 
+/// The one wording of a user cancellation: it reaches the window, the console and the journal, and
+/// those three must not drift apart.
+const CANCELLED: &str = "Отменено пользователем";
+
 fn guid() -> String {
     // Simple unique value without extra dependencies.
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
@@ -418,6 +422,29 @@ fn create_destination_dirs(dest_parent: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The places a transfer must never start from: the destination inside the folder that moves, the
+/// folder inside the destination, a Windows system folder, and the profile itself. One function
+/// keeps the same order and the same words in the plan and in the re-check just before the run.
+fn forbidden_location(source: &str, dest_parent: &str, dest_final: &str) -> Option<String> {
+    if under_or_equal(dest_parent, source) {
+        return Some("Папка назначения находится внутри переносимой папки.".into());
+    }
+    if under_or_equal(source, dest_final) {
+        return Some("Исходная папка находится внутри папки назначения.".into());
+    }
+    if critical_dirs().iter().any(|dir| under_or_equal(source, dir)) {
+        return Some(format!("Нельзя переносить системные каталоги Windows: {}", source));
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        if let Some(canonical_profile) = win::canonical(&profile) {
+            if same_path(source, &canonical_profile) {
+                return Some(format!("Нельзя переносить папку профиля пользователя целиком: {}", source));
+            }
+        }
+    }
+    None
+}
+
 pub fn build_plan(source_input: &str, dest_input: &str) -> Plan {
     let mut plan = Plan::default();
     let source_text = trim_input(source_input);
@@ -487,25 +514,9 @@ pub fn build_plan(source_input: &str, dest_input: &str) -> Plan {
         );
         return plan;
     }
-    if under_or_equal(&dest_parent, &source) {
-        plan.error = "Папка назначения находится внутри переносимой папки.".into();
+    if let Some(error) = forbidden_location(&source, &dest_parent, &dest_final) {
+        plan.error = error;
         return plan;
-    }
-    if under_or_equal(&source, &dest_final) {
-        plan.error = "Исходная папка находится внутри папки назначения.".into();
-        return plan;
-    }
-    if critical_dirs().iter().any(|dir| under_or_equal(&source, dir)) {
-        plan.error = format!("Нельзя переносить системные каталоги Windows: {}", source);
-        return plan;
-    }
-    if let Ok(profile) = std::env::var("USERPROFILE") {
-        if let Some(canonical_profile) = win::canonical(&profile) {
-            if same_path(&source, &canonical_profile) {
-                plan.error = format!("Нельзя переносить папку профиля пользователя целиком: {}", source);
-                return plan;
-            }
-        }
     }
     // The volume checks run on the deepest existing folder: the missing tail is created later, and
     // its volume is the one that holds that folder.
@@ -751,7 +762,7 @@ fn scan_dir(root: &str, rel: &str, depth: u32, entries: &mut Vec<Entry>, ctx: &m
         return Err(format!("Слишком глубокая вложенность каталогов: {}", rel));
     }
     if ctx.cancel_requested() {
-        return Err("Отменено пользователем".into());
+        return Err(CANCELLED.into());
     }
     let plain = win::join(root, rel);
     let Some(info) = win::file_info(&plain, false) else {
@@ -786,7 +797,7 @@ fn scan_dir(root: &str, rel: &str, depth: u32, entries: &mut Vec<Entry>, ctx: &m
             .map(|value| value.to_string())
             .ok_or_else(|| format!("В {} есть имя, которое нельзя прочитать как Unicode. Перенос отменён.", plain))?;
         if ctx.cancel_requested() {
-            return Err("Отменено пользователем".into());
+            return Err(CANCELLED.into());
         }
         let child_rel = win::join(rel, &name);
         let child_plain = win::join(&plain, &name);
@@ -1054,7 +1065,7 @@ fn copy_file(
     {
         let mut output = guard.as_file();
         let hash = copy_bytes(&mut reader, &mut output, ctx).map_err(|stop| match stop {
-            CopyStop::Cancelled => "Отменено пользователем".to_string(),
+            CopyStop::Cancelled => CANCELLED.to_string(),
             CopyStop::Read(error) => format!("Ошибка чтения {}: {}", source, error),
             CopyStop::Write(error) => format!("Ошибка записи {}: {}", target, error),
         })?;
@@ -1105,7 +1116,7 @@ fn copy_reparse(
     link: &ReparseLink,
     created: &mut std::collections::HashSet<win::ObjectId>,
 ) -> Result<(), String> {
-    if link.tag == 0xA000000C {
+    if link.tag == win::IO_REPARSE_TAG_SYMLINK {
         win::symlink(target, &link.link_text, link.is_dir)
             .map_err(|code| format!("Не удалось создать ссылку {}: {}", target, win::error_text(code)))?;
         match win::object_id(target, true) {
@@ -1114,7 +1125,7 @@ fn copy_reparse(
         };
         return Ok(());
     }
-    if link.tag == 0xA0000003 {
+    if link.tag == win::IO_REPARSE_TAG_MOUNT_POINT {
         if !win::create_dir_new(target) {
             return Err(format!("Не удалось создать каталог для junction {}", target));
         }
@@ -1148,7 +1159,7 @@ fn copy_tree(
 ) -> Result<(), String> {
     for index in 0..entries.len() {
         if ctx.cancel_requested() {
-            return Err("Отменено пользователем".into());
+            return Err(CANCELLED.into());
         }
         if !entries[index].is_dir || entries[index].reparse.is_some() {
             continue;
@@ -1207,7 +1218,7 @@ fn copy_tree(
             }
         }
         if ctx.cancel_requested() {
-            return Err("Отменено пользователем".into());
+            return Err(CANCELLED.into());
         }
         ctx.item = entries[index].rel.clone();
         ctx.report(false);
@@ -1222,7 +1233,7 @@ fn copy_tree(
             return Err("Тестовый сбой копирования".into());
         }
         if ctx.cancel_requested() {
-            return Err("Отменено пользователем".into());
+            return Err(CANCELLED.into());
         }
         let rel = entries[index].rel.clone();
         let source = win::join(&plan.source, &rel);
@@ -1399,14 +1410,14 @@ fn verify_entry(root: &str, entry: &Entry, ctx: &mut Ctx, caps: &Caps) -> Result
 fn collect_paths(root: &str, ctx: &mut Ctx) -> Result<Vec<String>, String> {
     fn walk(root: &str, rel: &str, out: &mut Vec<String>, ctx: &mut Ctx) -> Result<(), String> {
         if ctx.cancel_requested() {
-            return Err("Отменено пользователем".into());
+            return Err(CANCELLED.into());
         }
         out.push(rel.to_string());
         let plain = win::join(root, rel);
         let read = fs::read_dir(&plain).map_err(|e| format!("Не удалось прочитать {}: {}", plain, e))?;
         for item in read {
             if ctx.cancel_requested() {
-                return Err("Отменено пользователем".into());
+                return Err(CANCELLED.into());
             }
             let item = item.map_err(|e| format!("Ошибка чтения {}: {}", plain, e))?;
             // A lossy name would silently compare a different object than the one on disk.
@@ -1469,7 +1480,7 @@ fn verify_tree(root: &str, entries: &[Entry], ctx: &mut Ctx, caps: &Caps) -> Res
         ctx.report(false);
         verify_entry(root, entry, ctx, caps)?;
         if ctx.cancel_requested() {
-            return Err("Отменено пользователем".into());
+            return Err(CANCELLED.into());
         }
     }
     if !caps.hardlinks {
@@ -1510,7 +1521,7 @@ fn verify_source_unchanged(plan: &Plan, entries: &[Entry], ctx: &mut Ctx) -> Res
     let mut quiet = ctx.quiet();
     for entry in entries {
         if ctx.cancel_requested() {
-            return Err("Отменено пользователем".into());
+            return Err(CANCELLED.into());
         }
         let plain = win::join(&plan.source, &entry.rel);
         if let Some(link) = &entry.reparse {
@@ -2018,7 +2029,7 @@ fn link_still_valid(link: &str, target: &str, dest_id: win::ObjectId) -> bool {
         return false;
     }
     let Ok(reparse) = win::read_reparse(link) else { return false };
-    if reparse.tag != 0xA000000C {
+    if reparse.tag != win::IO_REPARSE_TAG_SYMLINK {
         return false;
     }
     let stored = win::normalize_target(&reparse.substitute);
@@ -2081,21 +2092,8 @@ fn revalidate_plan(plan: &Plan) -> Result<(), String> {
             None => return Err(format!("Не удалось открыть папку назначения: {}", plan.dest_parent)),
         },
     };
-    if under_or_equal(&dest_now, &source_now) {
-        return Err("Папка назначения находится внутри переносимой папки.".into());
-    }
-    if under_or_equal(&source_now, &plan.dest_final) {
-        return Err("Исходная папка находится внутри папки назначения.".into());
-    }
-    if critical_dirs().iter().any(|dir| under_or_equal(&source_now, dir)) {
-        return Err(format!("Нельзя переносить системные каталоги Windows: {}", source_now));
-    }
-    if let Ok(profile) = std::env::var("USERPROFILE") {
-        if let Some(canonical_profile) = win::canonical(&profile) {
-            if same_path(&source_now, &canonical_profile) {
-                return Err(format!("Нельзя переносить папку профиля пользователя целиком: {}", source_now));
-            }
-        }
+    if let Some(error) = forbidden_location(&source_now, &dest_now, &plan.dest_final) {
+        return Err(error);
     }
     Ok(())
 }
@@ -2436,7 +2434,7 @@ pub fn execute(plan: &Plan, sink: Option<&dyn Sink>, faults: &Faults) -> Outcome
         cleanup_staging(&mut outcome, plan, staging_id, &created);
         outcome.cancelled = true;
         outcome.message = "Отменено до переключения. Оригинал на месте.".into();
-        outcome.detail = "Отменено пользователем".into();
+        outcome.detail = CANCELLED.into();
         // The cleanup can leave an object behind: the record has to name it, or the next start
         // would not show what stayed on disk.
         journal.leftover = outcome.leftover.clone();
